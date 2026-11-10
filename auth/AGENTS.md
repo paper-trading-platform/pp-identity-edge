@@ -1,6 +1,6 @@
 # identity-edge/auth/: identity and tokens
 
-A .NET service for users, passwords, JWT access tokens, rotating refresh tokens, roles, public keys for local token verification, and one-time stream tickets. Epic E1, Layer 2, plus E10.2 (Extended). The root [AGENTS.md](../../AGENTS.md), the [constitution](../../docs/CONSTITUTION.md) and the [.NET conventions](../../docs/agent/conventions/dotnet.md) (vertical slices) apply. **The whole folder is the critical area "identity and tokens"** ([critical.md](../../docs/agent/critical.md)).
+A .NET service for users, passwords, JWT access tokens, rotating refresh tokens, roles mapped to permissions (the `perms` claim, [ADR-016](../../docs/agent/decisions/ADR-016-roles-mapped-to-permissions.md); this service holds the only role-to-permission mapping), public keys for local token verification, and one-time stream tickets. Epic E1, Layer 2, plus E10.2 (Extended). The root [AGENTS.md](../../AGENTS.md), the [constitution](../../docs/CONSTITUTION.md) and the [.NET conventions](../../docs/agent/conventions/dotnet.md) (vertical slices) apply. **The whole folder is the critical area "identity and tokens"** ([critical.md](../../docs/agent/critical.md)).
 
 ## Goal
 Only the right person gets in. Stolen or reused refresh tokens are caught. No secret ever reaches a log.
@@ -18,7 +18,7 @@ Only the right person gets in. Stolen or reused refresh tokens are caught. No se
 | E1.1 | Auth database (admin seeded from env) | E0.4 |
 | E1.2 | Register | E0.5, E1.1 |
 | E1.3 | Login and access token | E1.2 |
-| E1.4 | Roles and public keys | E1.3 |
+| E1.4 | Roles, the permissions they grant in `perms`, and public keys | E1.3 |
 | E1.5 ★ | Refresh rotation and logout | E1.3 |
 | E1.6 | Stream ticket (Redis, 30 s, one-time) | E1.3, E0.4 |
 | E10.2 | Display name (Extended) | E1.3 |
