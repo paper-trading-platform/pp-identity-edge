@@ -124,6 +124,9 @@ public class SchemaAndSeedTests(PostgresFixture pg)
     [InlineData(" a@x.io")]
     [InlineData("a@x.io ")]
     [InlineData("ab")]
+    [InlineData("a@x.io\n")]
+    [InlineData("a\t@x.io")]
+    [InlineData("a b@x.io")]
     public async Task Users_EmailMustBeTrimmedAndNotEmpty(string email)
     {
         var cs = await MigratedAsync();
@@ -173,6 +176,47 @@ public class SchemaAndSeedTests(PostgresFixture pg)
         Assert.Equal("consumed_at,expires_at,family_id,id,issued_at,replaced_by,revoked_at,token_hash,user_id", columns);
         Assert.Equal("bytea", await ScalarAsync<string>(cs,
             "SELECT data_type FROM information_schema.columns WHERE table_name = 'refresh_tokens' AND column_name = 'token_hash'"));
+    }
+
+    [Fact]
+    public async Task Users_EmailAndDisplayNameLengthsAreBounded()
+    {
+        var cs = await MigratedAsync();
+        var longLocal = new string('a', 243); // 243 + "@example.io" (11) = 254, the limit
+        Assert.Equal(1, await UserAsync(cs, Guid.NewGuid(), longLocal + "@example.io"));
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => UserAsync(cs, Guid.NewGuid(), longLocal + "b@example.io")));
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs, "UPDATE users SET display_name = '' WHERE char_length(email) = 254")));
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs, "UPDATE users SET display_name = @n WHERE char_length(email) = 254", ("n", new string('n', 51)))));
+        Assert.Equal(1, await ExecAsync(cs, "UPDATE users SET display_name = @n WHERE char_length(email) = 254", ("n", new string('n', 50))));
+    }
+
+    [Fact]
+    public async Task RefreshTokens_ReplacementAndTimestampsAreConsistent()
+    {
+        var cs = await MigratedAsync();
+        var user = Guid.NewGuid();
+        await UserAsync(cs, user, "c@x.io");
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var issued = DateTimeOffset.UtcNow;
+        async Task Insert(Guid id) => await ExecAsync(cs,
+            "INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, issued_at, expires_at) VALUES (@id, @u, @h, @f, @i, @x)",
+            ("id", id), ("u", user), ("h", Hash32()), ("f", Guid.NewGuid()), ("i", issued), ("x", issued.AddDays(7)));
+        await Insert(a);
+        await Insert(b);
+
+        // replaced_by only after consumption, never by itself
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs, "UPDATE refresh_tokens SET replaced_by = @b WHERE id = @a", ("a", a), ("b", b))));
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs,
+            "UPDATE refresh_tokens SET consumed_at = @t, replaced_by = id WHERE id = @a", ("a", a), ("t", issued.AddMinutes(1)))));
+        Assert.Equal(1, await ExecAsync(cs,
+            "UPDATE refresh_tokens SET consumed_at = @t, replaced_by = @b WHERE id = @a", ("a", a), ("b", b), ("t", issued.AddMinutes(1))));
+        // nothing happens before the token was issued
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs,
+            "UPDATE refresh_tokens SET consumed_at = @t WHERE id = @b", ("b", b), ("t", issued.AddMinutes(-1)))));
+        Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs,
+            "UPDATE refresh_tokens SET revoked_at = @t WHERE id = @b", ("b", b), ("t", issued.AddMinutes(-1)))));
+        Assert.Equal(1, await ExecAsync(cs, "UPDATE refresh_tokens SET revoked_at = @t WHERE id = @b", ("b", b), ("t", issued.AddMinutes(2))));
     }
 
     [Fact]
@@ -239,6 +283,8 @@ public class SchemaAndSeedTests(PostgresFixture pg)
     [InlineData("admin@example.test", "short")]
     [InlineData("not-an-email", "long-enough-password")]
     [InlineData("  ", "long-enough-password")]
+    [InlineData("admin@example.test", "          ")] // only spaces
+    [InlineData("admin@example.test", "x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890x1234567890")] // over 128 characters
     public async Task Seed_FailsClearly_WhenTheVariablesAreMissingOrWeak(string? email, string? password)
     {
         var cs = await pg.NewDatabaseAsync();

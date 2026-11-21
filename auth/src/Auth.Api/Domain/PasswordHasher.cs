@@ -19,13 +19,18 @@ public static class PasswordHasher
     private const int SaltBytes = 16;
     private const int HashBytes = 32;
 
-    private const int MaxMemoryKiB = 65_536;
-    private const int MaxIterations = 10;
-    private const int MaxLanes = 8;
+    // Twice what Hash produces: room to raise the parameters later, but a stored hash can never ask for much work.
+    private const int MaxMemoryKiB = 2 * MemoryKiB;
+    private const int MaxIterations = 2 * Iterations;
+    private const int MaxLanes = 2 * Lanes;
+
+    /// <summary>The longest password accepted, in characters: a longer input is a way to make the server do work.</summary>
+    public const int MaxPasswordLength = 128;
 
     public static string Hash(string password)
     {
         ArgumentException.ThrowIfNullOrEmpty(password);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(password.Length, MaxPasswordLength);
         var salt = RandomNumberGenerator.GetBytes(SaltBytes);
         var hash = Compute(password, salt, MemoryKiB, Iterations, Lanes, HashBytes);
         return string.Create(CultureInfo.InvariantCulture,
@@ -35,7 +40,7 @@ public static class PasswordHasher
     /// <summary>True if the password matches. Anything that is not a hash made by this class is simply a non-match.</summary>
     public static bool Verify(string password, string encoded)
     {
-        if (string.IsNullOrEmpty(password) || string.IsNullOrEmpty(encoded))
+        if (string.IsNullOrEmpty(password) || password.Length > MaxPasswordLength || string.IsNullOrEmpty(encoded))
         {
             return false;
         }
@@ -88,7 +93,17 @@ public static class PasswordHasher
 
     private static byte[]? FromBase64(string unpadded)
     {
+        // Strict: only the base64 alphabet, no padding and no whitespace (PHC form), and canonical trailing bits.
+        if (unpadded.Length == 0 || unpadded.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '+' && c != '/'))
+        {
+            return null;
+        }
         var padded = (unpadded.Length % 4) switch { 2 => unpadded + "==", 3 => unpadded + "=", 0 => unpadded, _ => null };
-        return padded is not null && Convert.TryFromBase64String(padded, new byte[padded.Length], out _) ? Convert.FromBase64String(padded) : null;
+        if (padded is null || !Convert.TryFromBase64String(padded, new byte[padded.Length], out _))
+        {
+            return null;
+        }
+        var bytes = Convert.FromBase64String(padded);
+        return Convert.ToBase64String(bytes).TrimEnd('=') == unpadded ? bytes : null; // non-canonical bits do not round-trip
     }
 }

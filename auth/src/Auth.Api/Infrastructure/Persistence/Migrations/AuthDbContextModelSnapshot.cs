@@ -78,9 +78,17 @@ namespace Auth.Api.Infrastructure.Persistence.Migrations
 
                     b.ToTable("refresh_tokens", null, t =>
                         {
+                            t.HasCheckConstraint("ck_refresh_tokens_consumed_after_issue", "consumed_at IS NULL OR consumed_at >= issued_at");
+
                             t.HasCheckConstraint("ck_refresh_tokens_expiry_after_issue", "expires_at > issued_at");
 
                             t.HasCheckConstraint("ck_refresh_tokens_hash_is_sha256", "octet_length(token_hash) = 32");
+
+                            t.HasCheckConstraint("ck_refresh_tokens_not_replaced_by_itself", "replaced_by IS NULL OR replaced_by <> id");
+
+                            t.HasCheckConstraint("ck_refresh_tokens_replaced_only_when_consumed", "replaced_by IS NULL OR consumed_at IS NOT NULL");
+
+                            t.HasCheckConstraint("ck_refresh_tokens_revoked_after_issue", "revoked_at IS NULL OR revoked_at >= issued_at");
                         });
                 });
 
@@ -148,7 +156,7 @@ namespace Auth.Api.Infrastructure.Persistence.Migrations
                         {
                             t.HasCheckConstraint("ck_users_display_name_length", "display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 50");
 
-                            t.HasCheckConstraint("ck_users_email_shape", "email = btrim(email) AND char_length(email) BETWEEN 3 AND 254");
+                            t.HasCheckConstraint("ck_users_email_shape", "char_length(email) BETWEEN 3 AND 254 AND email !~ '[[:space:][:cntrl:]]'");
 
                             t.HasCheckConstraint("ck_users_password_hash_argon2id", "password_hash LIKE '$argon2id$%'");
 

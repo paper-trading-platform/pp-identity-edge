@@ -16,7 +16,9 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
         {
             e.ToTable("users", t =>
             {
-                t.HasCheckConstraint("ck_users_email_shape", "email = btrim(email) AND char_length(email) BETWEEN 3 AND 254");
+                // no spaces, tabs, newlines or other control characters anywhere: "a@x.io\n" is not a second account
+                t.HasCheckConstraint("ck_users_email_shape",
+                    "char_length(email) BETWEEN 3 AND 254 AND email !~ '[[:space:][:cntrl:]]'");
                 // only a hash can be stored here: a plain password never fits this shape
                 t.HasCheckConstraint("ck_users_password_hash_argon2id", "password_hash LIKE '$argon2id$%'");
                 t.HasCheckConstraint("ck_users_status", "status IN ('active','banned')");
@@ -47,6 +49,11 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
             {
                 t.HasCheckConstraint("ck_refresh_tokens_hash_is_sha256", "octet_length(token_hash) = 32");
                 t.HasCheckConstraint("ck_refresh_tokens_expiry_after_issue", "expires_at > issued_at");
+                // a token is replaced only after it was consumed, never by itself, and nothing happens before it was issued
+                t.HasCheckConstraint("ck_refresh_tokens_replaced_only_when_consumed", "replaced_by IS NULL OR consumed_at IS NOT NULL");
+                t.HasCheckConstraint("ck_refresh_tokens_not_replaced_by_itself", "replaced_by IS NULL OR replaced_by <> id");
+                t.HasCheckConstraint("ck_refresh_tokens_consumed_after_issue", "consumed_at IS NULL OR consumed_at >= issued_at");
+                t.HasCheckConstraint("ck_refresh_tokens_revoked_after_issue", "revoked_at IS NULL OR revoked_at >= issued_at");
             });
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasColumnName("id");

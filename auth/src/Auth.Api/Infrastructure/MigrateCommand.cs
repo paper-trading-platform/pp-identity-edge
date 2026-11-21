@@ -49,16 +49,18 @@ public static class MigrateCommand
 
         if (await AdminExistsAsync(conn, null, ct))
         {
-            await stdout.WriteLineAsync("admin user: already exists, left untouched");
+            // Note: any admin counts, even a banned one; a lost admin is recovered in the database, not by seeding again.
+            await stdout.WriteLineAsync("admin user: already exists, left untouched (ADMIN_EMAIL and ADMIN_PASSWORD are ignored)");
             return 0;
         }
 
         var email = getenv("ADMIN_EMAIL")?.Trim();
         var password = getenv("ADMIN_PASSWORD");
-        if (!ValidEmail(email) || password is null || password.Length < MinPasswordLength)
+        if (!ValidEmail(email) || password is null || password.Length < MinPasswordLength || password.Length > PasswordHasher.MaxPasswordLength
+            || string.IsNullOrWhiteSpace(password))
         {
             await stderr.WriteLineAsync(
-                $"error: no admin user exists yet: set ADMIN_EMAIL (an email address) and ADMIN_PASSWORD (at least {MinPasswordLength} characters)");
+                $"error: no admin user exists yet: set ADMIN_EMAIL (an email address) and ADMIN_PASSWORD (at least {MinPasswordLength} and at most {PasswordHasher.MaxPasswordLength} characters, not only spaces)");
             return 2;
         }
 
