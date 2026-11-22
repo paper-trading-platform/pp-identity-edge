@@ -34,7 +34,7 @@ public static class Login
 
         var email = EmailRules.Normalize(parsed.Email!); // null: not an address, which can only be an unknown email
         if (!perEmail.TryAcquire(email ?? "invalid-address", out var wait)) // junk that is not an address shares one key, so it cannot fill the table
-         return TooMany(http, wait);
+            return TooMany(http, wait);
 
         var password = PasswordPolicy.Normalize(parsed.Password!);
         var user = email is null ? null : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email.ToLower() == email, ct);
