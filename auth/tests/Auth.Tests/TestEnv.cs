@@ -82,6 +82,14 @@ public sealed class AuthEnv : IAsyncDisposable
         return new AuthEnv(factory, cs, logs);
     }
 
+    /// <summary>A POST whose whole response (status, headers, body) the test wants to look at.</summary>
+    public async Task<HttpResponseMessage> PostRawAsync(string url, string json, IDictionary<string, string>? headers = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+        foreach (var (k, v) in headers ?? new Dictionary<string, string>()) request.Headers.Add(k, v);
+        return await Client.SendAsync(request);
+    }
+
     public async Task<(int Status, JsonElement Body, string ContentType)> PostJsonAsync(string url, string json)
     {
         using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");

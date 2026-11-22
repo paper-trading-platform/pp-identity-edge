@@ -222,4 +222,157 @@ public class RegisterTests(PostgresFixture pg)
         Assert.Equal(429, over.Status);
         ContractFiles.AssertValid(problem, over.Body);
     }
+
+    // ---- found by the fresh-context review of E1.2 ----
+
+    // built with casts, so that no invisible or look-alike character sits in this source file
+    public static IEnumerable<object[]> NonAsciiEmails() =>
+    [
+        ["a" + (char)0x200B + "@example.test"], // zero width space: looks like a@example.test
+        ["a" + (char)0x202E + "@example.test"], // right-to-left override
+        [(char)0x0130 + "@example.test"], // dotted capital I: lower() differs between .NET and PostgreSQL
+        [(char)0xFF41 + "@example.test"], // fullwidth a
+        [(char)0x0430 + "@example.test"], // Cyrillic a
+        ["a@exampl" + (char)0x00E9 + ".test"],
+    ];
+
+    [Theory]
+    [MemberData(nameof(NonAsciiEmails))]
+    public async Task Register_accepts_only_plain_ascii_emails(string email)
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var (status, body, _) = await env.PostJsonAsync("/register", Body(email, NewPassword()));
+        Assert.Equal(400, status);
+        Assert.True(body.GetProperty("errors").TryGetProperty("email", out _));
+        Assert.Equal(0L, await ScalarAsync<long>(env.ConnectionString, "SELECT count(*) FROM users"));
+    }
+
+    // the JSON text itself carries the escape (a backslash, u, d800), which the reader later refuses to turn into a string
+    public static IEnumerable<object[]> LoneSurrogateBodies() =>
+    [
+        ["{\"email\":\"x@example.test\",\"password\":\"\\ud800abcdefghij\"}"], // in the password
+        ["{\"email\":\"x\\udc00@example.test\",\"password\":\"0123456789\"}"], // in the email
+        ["{\"email\":\"x@example.test\",\"password\":\"0123456789\",\"\\ud800\":1}"], // in a name
+    ];
+
+    [Theory]
+    [MemberData(nameof(LoneSurrogateBodies))]
+    public async Task Register_a_lone_surrogate_in_the_json_is_a_400_not_a_500(string json)
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var response = await env.PostRawAsync("/register", json);
+        Assert.Equal(400, (int)response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+    }
+
+    [Fact]
+    public async Task Register_rejects_duplicate_json_keys()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var response = await env.PostRawAsync("/register", """{"email":"a@example.test","email":"b@example.test","password":"0123456789"}""");
+        Assert.Equal(400, (int)response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Register_requires_a_json_content_type()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        using var content = new StringContent(Body("ct@example.test", NewPassword()), System.Text.Encoding.UTF8, "text/plain"); // what a cross-site form can send
+        using var response = await env.Client.PostAsync("/register", content);
+        Assert.Equal(400, (int)response.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>(env.ConnectionString, "SELECT count(*) FROM users"));
+    }
+
+    [Fact]
+    public async Task Register_a_database_failure_is_a_plain_500_with_no_secret_anywhere()
+    {
+        var dbPassword = "db-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+        await using var env = await AuthEnv.CreateAsync(pg, new Dictionary<string, string?>
+        {
+            ["AUTH_DB_CONNECTION"] = $"Host=127.0.0.1;Port=1;Database=x;Username=x;Password={dbPassword};Timeout=2;Pooling=false",
+        });
+        var password = NewPassword();
+        using var response = await env.PostRawAsync("/register", Body("fail@example.test", password));
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.Equal(500, (int)response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("urn:pptrade:problem:internal", JsonDocument.Parse(text).RootElement.GetProperty("type").GetString());
+        foreach (var secret in new[] { password, dbPassword, "fail@example.test" })
+        {
+            Assert.DoesNotContain(secret, text);
+            Assert.DoesNotContain(env.Logs.Lines, line => line.Contains(secret, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task Register_a_forwarded_for_header_does_not_give_a_fresh_rate_limit_bucket()
+    {
+        // no proxy is trusted (AUTH_TRUSTED_PROXIES is unset), so the header is ignored and cannot be used to dodge the limit
+        await using var env = await AuthEnv.CreateAsync(pg, new Dictionary<string, string?> { ["AUTH_REGISTER_RATE_PER_MINUTE"] = "2" });
+        var statuses = new List<int>();
+        for (var i = 0; i < 5; i++)
+        {
+            using var response = await env.PostRawAsync("/register", Body($"xff{i}@example.test", NewPassword()), new Dictionary<string, string> { ["X-Forwarded-For"] = $"203.0.113.{i}" });
+            statuses.Add((int)response.StatusCode);
+        }
+        Assert.Equal([201, 201, 429, 429, 429], statuses);
+    }
+
+    [Fact]
+    public async Task Register_normalizes_the_password_unicode_before_hashing()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var decomposed = "cafe" + (char)0x0301 + "-password-1"; // e + a combining acute accent
+        var composed = "caf" + (char)0x00E9 + "-password-1";
+        Assert.Equal(201, (await env.PostJsonAsync("/register", Body("nfc@example.test", decomposed))).Status);
+        var stored = await ScalarAsync<string>(env.ConnectionString, "SELECT password_hash FROM users WHERE email = 'nfc@example.test'");
+        Assert.True(Api.Domain.PasswordHasher.Verify(composed, stored), "the stored hash is of the NFC form, so the same password typed on another platform matches");
+    }
+}
+
+public class RegisterSupportTests
+{
+    [Theory]
+    [InlineData("203.0.113.7", "203.0.113.7")]
+    [InlineData("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64")] // the same /64, so rotating the host part is no fresh bucket
+    public void The_rate_limit_key_is_the_address_with_ipv6_cut_to_its_64_bit_prefix(string address, string key)
+    {
+        Assert.Equal(key, Api.Infrastructure.ClientKey.For(System.Net.IPAddress.Parse(address)));
+    }
+
+    [Fact]
+    public void A_missing_address_is_one_shared_key()
+    {
+        Assert.Equal("unknown", Api.Infrastructure.ClientKey.For(null));
+    }
+
+    [Fact]
+    public async Task The_hash_gate_lets_only_so_many_hashes_run_and_turns_the_rest_away_after_the_wait()
+    {
+        var gate = new Api.Infrastructure.HashGate(maxConcurrent: 2, maxWait: TimeSpan.FromMilliseconds(150));
+        var release = new TaskCompletionSource();
+        var running = 0;
+        var peak = 0;
+
+        async Task<bool> WorkAsync()
+        {
+            using var lease = await gate.EnterAsync(CancellationToken.None);
+            if (lease is null) return false;
+            var now = Interlocked.Increment(ref running);
+            peak = Math.Max(peak, now);
+            await release.Task;
+            Interlocked.Decrement(ref running);
+            return true;
+        }
+
+        var tasks = Enumerable.Range(0, 5).Select(_ => WorkAsync()).ToArray();
+        await Task.Delay(400); // the waiting ones give up after 150 ms
+        Assert.Equal(2, running);
+        release.SetResult();
+        var results = await Task.WhenAll(tasks);
+        Assert.Equal(2, results.Count(r => r));
+        Assert.Equal(3, results.Count(r => !r));
+        Assert.Equal(2, peak);
+    }
 }

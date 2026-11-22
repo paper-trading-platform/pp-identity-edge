@@ -18,6 +18,13 @@ public static class Problems
     public static IResult Unauthorized(HttpContext http, string type, string title) =>
         Results.Problem(type: type, title: title, statusCode: StatusCodes.Status401Unauthorized, instance: http.Request.Path);
 
+    /// <summary>Too many password hashes are running at once (HashGate): the caller may retry shortly.</summary>
+    public static IResult Busy(HttpContext http)
+    {
+        http.Response.Headers.RetryAfter = "2";
+        return Results.Problem(type: "urn:pptrade:problem:too-many-requests", title: "Too many requests", statusCode: StatusCodes.Status429TooManyRequests, instance: http.Request.Path);
+    }
+
     public static IResult Internal(HttpContext http) =>
         Results.Problem(type: "urn:pptrade:problem:internal", title: "Something went wrong", statusCode: StatusCodes.Status500InternalServerError, instance: http.Request.Path);
 

@@ -16,7 +16,6 @@ namespace Auth.Api.Features.Accounts.Register;
 public static class Register
 {
     private const int MaxBodyBytes = 16 * 1024; // room for a 5,000-character password in a 400, nothing more
-    private const int MinPasswordLength = 10;
     private const int MaxEmailLength = 254;
     private const string UniqueViolation = "23505";
 
@@ -26,20 +25,28 @@ public static class Register
         return routes;
     }
 
-    private static async Task<IResult> HandleAsync(HttpContext http, AuthDbContext db, CancellationToken ct)
+    private static async Task<IResult> HandleAsync(HttpContext http, AuthDbContext db, HashGate gate, CancellationToken ct)
     {
+        if (!IsJson(http.Request.ContentType)) return Problems.Validation(http, new() { ["body"] = ["must be application/json"] });
         var parsed = await ReadBodyAsync(http, ct);
         if (parsed.Errors is not null) return Problems.Validation(http, parsed.Errors);
-        var (email, password) = (parsed.Email!, parsed.Password!);
+        var email = parsed.Email!;
+        var password = PasswordPolicy.Normalize(parsed.Password!); // the same normalization at login
 
         var errors = new Dictionary<string, string[]>();
         var normalized = NormalizeEmail(email);
         if (normalized is null) errors["email"] = ["must be a valid email address of at most 254 characters"];
-        if (password.Length < MinPasswordLength) errors["password"] = [$"must have at least {MinPasswordLength} characters"];
+        if (password.Length < PasswordPolicy.MinLength) errors["password"] = [$"must have at least {PasswordPolicy.MinLength} characters"];
         else if (password.Length > PasswordHasher.MaxPasswordLength) errors["password"] = [$"must have at most {PasswordHasher.MaxPasswordLength} characters"];
         if (errors.Count > 0) return Problems.Validation(http, errors);
 
-        var user = new UserRow { Id = Guid.NewGuid(), Email = normalized!, PasswordHash = PasswordHasher.Hash(password) };
+        string hash;
+        using (var lease = await gate.EnterAsync(ct))
+        {
+            if (lease is null) return Problems.Busy(http); // too many hashes at once: ask the caller to retry
+            hash = PasswordHasher.Hash(password);
+        }
+        var user = new UserRow { Id = Guid.NewGuid(), Email = normalized!, PasswordHash = hash };
         db.Users.Add(user);
         db.UserRoles.Add(new UserRoleRow { UserId = user.Id, Role = RolePermissions.Trader });
         try
@@ -86,21 +93,31 @@ public static class Register
         {
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return new Parsed(null, null, Bad("must be a JSON object with an email and a password"));
             string? email = null, password = null;
-            foreach (var property in doc.RootElement.EnumerateObject())
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            try
             {
-                switch (property.Name)
+                foreach (var property in doc.RootElement.EnumerateObject())
                 {
-                    case "email" when property.Value.ValueKind == JsonValueKind.String:
-                        email = property.Value.GetString();
-                        break;
-                    case "password" when property.Value.ValueKind == JsonValueKind.String:
-                        password = property.Value.GetString();
-                        break;
-                    case "email" or "password":
-                        return new Parsed(null, null, new Dictionary<string, string[]> { [property.Name] = ["must be a string"] });
-                    default:
-                        return new Parsed(null, null, Bad("must contain only an email and a password"));
+                    if (!seen.Add(property.Name)) return new Parsed(null, null, Bad("must not repeat a field")); // the last of two "email" keys must never win silently
+                    switch (property.Name)
+                    {
+                        case "email" when property.Value.ValueKind == JsonValueKind.String:
+                            email = property.Value.GetString();
+                            break;
+                        case "password" when property.Value.ValueKind == JsonValueKind.String:
+                            password = property.Value.GetString();
+                            break;
+                        case "email" or "password":
+                            return new Parsed(null, null, new Dictionary<string, string[]> { [property.Name] = ["must be a string"] });
+                        default:
+                            return new Parsed(null, null, Bad("must contain only an email and a password"));
+                    }
                 }
+            }
+            catch (InvalidOperationException)
+            {
+                // a string that is not valid Unicode (a lone surrogate escape): the reader refuses to hand it over
+                return new Parsed(null, null, Bad("must be valid text"));
             }
             if (email is null || password is null)
             {
@@ -113,6 +130,9 @@ public static class Register
         }
     }
 
+    private static bool IsJson(string? contentType) =>
+        contentType is not null && contentType.Split(';')[0].Trim().Equals("application/json", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// The email as it is stored: padding spaces removed and lower-cased. Only plain spaces count as padding, so "a@x.io\n" stays
     /// invalid instead of becoming a second spelling of an existing account. Null when it is not an acceptable address.
@@ -121,7 +141,9 @@ public static class Register
     {
         var email = raw.Trim(' ');
         if (email.Length is < 3 or > MaxEmailLength) return null;
-        if (email.Any(c => char.IsWhiteSpace(c) || char.IsControl(c))) return null;
+        // plain printable ASCII only: look-alike (Cyrillic, fullwidth), invisible (zero width, bidi) and locale-dependent characters
+        // (the dotted capital I, which .NET and PostgreSQL lower-case differently) would make a second spelling of one address
+        if (email.Any(c => c is < '\u0021' or > '\u007E')) return null;
         var at = email.IndexOf('@', StringComparison.Ordinal);
         if (at <= 0 || at == email.Length - 1 || email.IndexOf('@', at + 1) >= 0) return null;
         return email.ToLowerInvariant();
