@@ -83,7 +83,7 @@ public class LoginTests(PostgresFixture pg)
         var jwt = new JsonWebToken(token);
         Assert.Equal("RS256", jwt.Alg);
         Assert.Equal("JWT", jwt.Typ);
-        Assert.False(string.IsNullOrEmpty(jwt.Kid));
+        Assert.Equal(Api.Infrastructure.JwtKeys.TryLoad(TestKeys.PrivatePem, out _)!.Kid, jwt.Kid); // the RFC 7638 thumbprint of the public key
         Assert.Equal(body.GetProperty("userId").GetString(), jwt.Subject);
         Assert.Equal(900, new DateTimeOffset(jwt.ValidTo).ToUnixTimeSeconds() - new DateTimeOffset(jwt.IssuedAt).ToUnixTimeSeconds());
         Assert.Equal(["orders:write"], jwt.GetPayloadValue<string[]>("perms"));
@@ -123,11 +123,8 @@ public class LoginTests(PostgresFixture pg)
         var (_, text, response) = await LoginAsync(env, "cookie@example.test", password);
         var cookie = RefreshCookie(response);
         var attributes = cookie.Split(';').Select(a => a.Trim()).ToArray();
-        Assert.Contains("HttpOnly", attributes);
-        Assert.Contains("Secure", attributes);
-        Assert.Contains("SameSite=Strict", attributes, StringComparer.OrdinalIgnoreCase);
-        Assert.Contains("Path=/api/auth", attributes);
-        Assert.Contains("Max-Age=604800", attributes);
+        // exactly these attributes (no Domain, no Expires): what the contract says
+        Assert.Equal(["HttpOnly", "Max-Age=604800", "Path=/api/auth", "SameSite=Strict", "Secure"], attributes.Skip(1).Order(StringComparer.Ordinal).ToArray());
         var value = attributes[0]["pp_refresh=".Length..];
         Assert.True(value.Length >= 43, "a 32-byte token in base64url is at least 43 characters");
         Assert.DoesNotContain(value, text); // never in the body
@@ -317,5 +314,98 @@ public class LoginTests(PostgresFixture pg)
         {
             ContractFiles.AssertValid(problem, JsonDocument.Parse(text).RootElement);
         }
+    }
+
+    // ---- found by the fresh-context review of E1.3 ----
+
+    [Fact]
+    public async Task Login_per_email_limit_counts_case_and_padding_variants_together_and_known_like_unknown()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg, new Dictionary<string, string?> { ["AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE"] = "3" });
+        await RegisterAsync(env, "victim@example.test");
+        var variants = new[] { "victim@example.test", "VICTIM@example.test", "  victim@example.test ", "Victim@Example.Test", "victim@example.test" };
+        var known = new List<int>();
+        foreach (var v in variants) known.Add((await LoginAsync(env, v, "guess-" + known.Count + "-password")).Status);
+        Assert.Equal([401, 401, 401, 429, 429], known);
+
+        // an unknown email is limited exactly the same, so the limiter does not tell the two apart
+        var unknown = new List<int>();
+        foreach (var v in new[] { "ghost@example.test", "GHOST@example.test", " ghost@example.test", "Ghost@example.test", "ghost@example.test" }) unknown.Add((await LoginAsync(env, v, "guess-" + unknown.Count + "-password")).Status);
+        Assert.Equal(known, unknown);
+    }
+
+    [Fact]
+    public async Task Login_junk_that_is_not_an_address_shares_one_limiter_key_and_cannot_fill_the_table()
+    {
+        var limiter = new Api.Infrastructure.EmailRateLimiter(2, TimeProvider.System);
+        Assert.True(limiter.TryAcquire("invalid-address", out _));
+        Assert.True(limiter.TryAcquire("invalid-address", out _));
+        Assert.False(limiter.TryAcquire("invalid-address", out var wait));
+        Assert.True(wait > TimeSpan.Zero);
+        Assert.Equal(1, limiter.Tracked);
+
+        await using var env = await AuthEnv.CreateAsync(pg);
+        for (var i = 0; i < 20; i++) await LoginAsync(env, new string('x', 5000) + i, "whatever-password-1"); // 20 different junk strings
+        var statuses = new List<int>();
+        for (var i = 0; i < 3; i++) statuses.Add((await LoginAsync(env, "real" + i + "@example.test", "whatever-password-1")).Status);
+        Assert.All(statuses, s => Assert.Equal(401, s)); // other emails are not affected by the junk
+    }
+
+    [Fact]
+    public void The_limiter_is_bounded_and_turns_away_new_emails_when_full_but_keeps_counting_known_ones()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var clock = new FakeClock(now);
+        var limiter = new Api.Infrastructure.EmailRateLimiter(5, clock);
+        for (var i = 0; i < Api.Infrastructure.EmailRateLimiter.MaxTracked; i++) Assert.True(limiter.TryAcquire("e" + i, out _));
+        Assert.Equal(Api.Infrastructure.EmailRateLimiter.MaxTracked, limiter.Tracked);
+        Assert.False(limiter.TryAcquire("brand-new", out _)); // full within one minute: a new key is refused, the table does not grow
+        Assert.Equal(Api.Infrastructure.EmailRateLimiter.MaxTracked, limiter.Tracked);
+        Assert.True(limiter.TryAcquire("e1", out _)); // a known key still has its normal limit
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.True(limiter.TryAcquire("brand-new", out _)); // the old windows are purged and there is room again
+        Assert.True(limiter.Tracked < Api.Infrastructure.EmailRateLimiter.MaxTracked);
+    }
+
+    private sealed class FakeClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan by) => _now += by;
+    }
+
+    [Fact]
+    public async Task Login_failures_are_identical_also_for_a_non_address_a_very_long_password_and_in_their_headers()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var password = await RegisterAsync(env, "same@example.test");
+        var wrong = await LoginAsync(env, "same@example.test", "not-the-password-0");
+        var cases = new[]
+        {
+            await LoginAsync(env, "not-an-address", password),
+            await LoginAsync(env, "same@example.test", new string('p', 129)),
+            await LoginAsync(env, "same@example.test", new string('p', 5000)),
+            await LoginAsync(env, "nobody@example.test", "not-the-password-0"),
+        };
+        string Headers(HttpResponseMessage r) => string.Join("|", r.Headers.Select(h => h.Key + "=" + string.Join(",", h.Value)).Where(h => !h.StartsWith("Date=", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+            + "|" + r.Content.Headers.ContentType + "|" + (int)r.StatusCode;
+        foreach (var c in cases)
+        {
+            Assert.Equal(wrong.Text, c.Text);
+            Assert.Equal(Headers(wrong.Response), Headers(c.Response));
+            Assert.Contains("no-store", c.Response.Headers.CacheControl?.ToString()); // on failures too, not only on the 200
+        }
+    }
+
+    [Fact]
+    public async Task Login_the_dummy_hash_costs_as_much_as_a_real_one()
+    {
+        var dummy = (string)typeof(Api.Features.Tokens.Login.Login).GetField("DummyHash", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        var real = PasswordHasher.Hash(NewPassword());
+        Assert.Equal(real.Split('$')[3], dummy.Split('$')[3]); // m, t and p are the same, so a cheaper dummy cannot slip in
+        Assert.Equal(real.Split('$')[4].Length, dummy.Split('$')[4].Length);
+        await Task.CompletedTask;
     }
 }

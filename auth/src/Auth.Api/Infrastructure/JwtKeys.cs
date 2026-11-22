@@ -41,9 +41,10 @@ public sealed class JwtKeys
             error = "AUTH_JWT_PRIVATE_KEY_PEM is not set (an RSA private key in PEM form; `Auth.Api genkey` makes one)";
             return null;
         }
+        RSA? rsa = null;
         try
         {
-            var rsa = RSA.Create();
+            rsa = RSA.Create();
             rsa.ImportFromPem(pem);
             if (rsa.KeySize < MinKeyBits)
             {
@@ -55,8 +56,10 @@ public sealed class JwtKeys
             _ = rsa.ExportParameters(true);
             return new JwtKeys(rsa, Thumbprint(rsa));
         }
-        catch (Exception e) when (e is CryptographicException or ArgumentException)
+        catch (Exception)
         {
+            // whatever went wrong, the reason is this fixed sentence: the exception text could quote the input
+            rsa?.Dispose();
             error = "AUTH_JWT_PRIVATE_KEY_PEM is not a usable RSA private key in PEM form";
             return null;
         }

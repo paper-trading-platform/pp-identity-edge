@@ -26,12 +26,15 @@ public static class Login
     private static async Task<IResult> HandleAsync(
         HttpContext http, AuthDbContext db, HashGate gate, EmailRateLimiter perEmail, TokenIssuer issuer, TimeProvider clock, CancellationToken ct)
     {
+        http.Response.Headers.CacheControl = "no-store"; // every answer of this route, not only the 200
+        http.Response.Headers.Pragma = "no-cache";
         if (!CredentialBody.IsJson(http.Request.ContentType)) return Problems.Validation(http, new() { ["body"] = ["must be application/json"] });
         var parsed = await CredentialBody.ReadAsync(http, ct);
         if (parsed.Errors is not null) return Problems.Validation(http, parsed.Errors);
 
         var email = EmailRules.Normalize(parsed.Email!); // null: not an address, which can only be an unknown email
-        if (!perEmail.TryAcquire(email ?? parsed.Email!.Trim().ToLowerInvariant(), out var wait)) return TooMany(http, wait);
+        if (!perEmail.TryAcquire(email ?? "invalid-address", out var wait)) // junk that is not an address shares one key, so it cannot fill the table
+         return TooMany(http, wait);
 
         var password = PasswordPolicy.Normalize(parsed.Password!);
         var user = email is null ? null : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email.ToLower() == email, ct);
@@ -49,6 +52,7 @@ public static class Login
 
         var roles = await db.UserRoles.AsNoTracking().Where(r => r.UserId == user.Id).Select(r => r.Role).ToListAsync(ct);
         var now = clock.GetUtcNow();
+        var accessToken = issuer.CreateAccessToken(user.Id, roles); // built first: nothing is stored or sent if it cannot be
         var (refreshValue, refreshHash) = TokenIssuer.NewRefreshToken();
         db.RefreshTokens.Add(new RefreshTokenRow
         {
@@ -61,13 +65,11 @@ public static class Login
         });
         await db.SaveChangesAsync(ct);
 
-        http.Response.Headers.CacheControl = "no-store";
-        http.Response.Headers.Pragma = "no-cache";
-        RefreshCookie.Set(http.Response, refreshValue);
+        RefreshCookie.Set(http.Response, refreshValue); // last: only after the row is stored
         var permissions = RolePermissions.For(roles);
         return Results.Json(new
         {
-            accessToken = issuer.CreateAccessToken(user.Id, roles),
+            accessToken,
             tokenType = "Bearer",
             expiresIn = (int)TokenIssuer.AccessLifetime.TotalSeconds,
             userId = user.Id,
