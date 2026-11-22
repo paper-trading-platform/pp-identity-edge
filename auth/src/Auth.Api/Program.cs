@@ -1,5 +1,7 @@
 using System.Threading.RateLimiting;
+using Auth.Api.Domain;
 using Auth.Api.Features.Accounts.Register;
+using Auth.Api.Features.Tokens.Login;
 using Auth.Api.Infrastructure;
 using Auth.Api.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Diagnostics;
@@ -9,6 +11,13 @@ using Microsoft.EntityFrameworkCore;
 if (args.Length > 0 && args[0] == "migrate")
 {
     return await MigrateCommand.RunAsync(Environment.GetEnvironmentVariable, Console.Out, Console.Error);
+}
+
+// `Auth.Api genkey` prints a new RSA signing key (PKCS#8 PEM) to put in AUTH_JWT_PRIVATE_KEY_PEM. It is the only thing this program ever prints that is a secret.
+if (args.Length > 0 && args[0] == "genkey")
+{
+    Console.Out.Write(JwtKeys.Generate());
+    return 0;
 }
 
 var builder = WebApplication.CreateBuilder(args);
@@ -25,6 +34,14 @@ builder.Services.AddRateLimiter(options =>
         var retry = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var after) ? after : TimeSpan.FromMinutes(1);
         await Problems.TooManyRequestsAsync(context.HttpContext, retry);
     };
+    // POST /login: a fixed window per client address (AUTH_LOGIN_RATE_PER_MINUTE, default 10). The per-email limit is EmailRateLimiter.
+    options.AddPolicy("login", http =>
+    {
+        var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()["AUTH_LOGIN_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 10;
+        return RateLimitPartition.GetFixedWindowLimiter(
+            ClientKey.For(http.Connection.RemoteIpAddress),
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+    });
     options.AddPolicy("register", http =>
     {
         var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()["AUTH_REGISTER_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 10;
@@ -33,6 +50,16 @@ builder.Services.AddRateLimiter(options =>
             _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
     });
 });
+
+// Tokens: the RSA key is loaded and checked when the first request needs it and, at start, below (a bad key stops the service).
+builder.Services.AddSingleton(sp =>
+    JwtKeys.TryLoad(sp.GetRequiredService<IConfiguration>()["AUTH_JWT_PRIVATE_KEY_PEM"], out _)
+    ?? throw new InvalidOperationException("the signing key is not usable"));
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<TokenIssuer>();
+builder.Services.AddSingleton(sp => new EmailRateLimiter(
+    int.TryParse(sp.GetRequiredService<IConfiguration>()["AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE"], out var n) && n > 0 ? n : 5,
+    sp.GetRequiredService<TimeProvider>()));
 
 // At most this many password hashes at once (each takes about 19 MiB), and a caller waits at most 5 seconds for a slot.
 builder.Services.AddSingleton(sp => new HashGate(
@@ -62,6 +89,13 @@ if (string.IsNullOrWhiteSpace(app.Configuration["AUTH_DB_CONNECTION"]))
     return 2;
 }
 
+// The signing key is checked at start: the name of the variable is printed, never a part of the key.
+if (JwtKeys.TryLoad(app.Configuration["AUTH_JWT_PRIVATE_KEY_PEM"], out var keyError) is null)
+{
+    Console.Error.WriteLine("error: " + keyError);
+    return 2;
+}
+
 // An unexpected error is a plain problem: no exception text, no stack, nothing that could carry a secret.
 app.UseExceptionHandler(errors => errors.Run(async http =>
 {
@@ -73,6 +107,7 @@ app.UseRateLimiter();
 
 app.MapGet("/healthz", () => Results.Ok());
 app.MapRegister();
+app.MapLogin();
 
 app.Run();
 return 0;

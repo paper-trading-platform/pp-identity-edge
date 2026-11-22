@@ -137,9 +137,9 @@ public class LoginTests(PostgresFixture pg)
         Assert.Equal(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)), stored);
         var row = await ScalarAsync<string>(env.ConnectionString, "SELECT refresh_tokens::text FROM refresh_tokens");
         Assert.DoesNotContain(value, row);
-        var days = await ScalarAsync<double>(env.ConnectionString, "SELECT extract(epoch FROM expires_at - issued_at) / 86400 FROM refresh_tokens");
-        Assert.Equal(7.0, days, 3);
-        Assert.Null(await ScalarAsync<object?>(env.ConnectionString, "SELECT consumed_at FROM refresh_tokens") is DBNull ? null : "set");
+        var days = await ScalarAsync<decimal>(env.ConnectionString, "SELECT extract(epoch FROM expires_at - issued_at) / 86400 FROM refresh_tokens");
+        Assert.Equal(7.0, (double)days, 3);
+        Assert.True(await ScalarAsync<bool>(env.ConnectionString, "SELECT consumed_at IS NULL AND revoked_at IS NULL AND replaced_by IS NULL FROM refresh_tokens"));
     }
 
     [Fact]
@@ -219,6 +219,17 @@ public class LoginTests(PostgresFixture pg)
         await using var env = await AuthEnv.CreateAsync(pg);
         var password = await RegisterAsync(env, "login@example.test");
         Assert.Equal(200, (await LoginAsync(env, email, password)).Status);
+    }
+
+    [Fact]
+    public async Task Login_treats_a_password_typed_in_another_unicode_form_as_the_same_password()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var decomposed = "cafe" + (char)0x0301 + "-password-1";
+        var composed = "caf" + (char)0x00E9 + "-password-1";
+        await RegisterAsync(env, "nfc@example.test", decomposed);
+        Assert.Equal(200, (await LoginAsync(env, "nfc@example.test", composed)).Status);
+        Assert.Equal(200, (await LoginAsync(env, "nfc@example.test", decomposed)).Status);
     }
 
     [Fact]
