@@ -12,7 +12,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace Gateway.Tests;
 
-public sealed record Seen(string Method, string PathAndQuery, string? Authorization, string Body);
+public sealed record Seen(string Method, string PathAndQuery, string? Authorization, string Body, string? RequestId = null);
 
 /// <summary>A real HTTP server on a loopback port that records every request it gets and answers with its own name.</summary>
 public sealed class FakeBackend : IAsyncDisposable
@@ -50,7 +50,7 @@ public sealed class FakeBackend : IAsyncDisposable
         {
             using var reader = new StreamReader(http.Request.Body);
             var body = await reader.ReadToEndAsync();
-            self!._seen.Enqueue(new Seen(http.Request.Method, http.Request.Path + http.Request.QueryString, http.Request.Headers.Authorization.ToString() is { Length: > 0 } a ? a : null, body));
+            self!._seen.Enqueue(new Seen(http.Request.Method, http.Request.Path + http.Request.QueryString, http.Request.Headers.Authorization.ToString() is { Length: > 0 } a ? a : null, body, http.Request.Headers["X-Request-Id"].ToString() is { Length: > 0 } r ? r : null));
             if (self.Delay > TimeSpan.Zero) await Task.Delay(self.Delay, http.RequestAborted);
             http.Response.StatusCode = self.Status;
             http.Response.ContentType = "application/json";
