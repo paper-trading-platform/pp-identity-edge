@@ -9,11 +9,7 @@ public static class BackendHealth
     public const string ClientName = "backend-health";
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(2);
 
-    public static IEndpointRouteBuilder MapBackendHealth(this IEndpointRouteBuilder routes)
-    {
-        routes.MapGet("/health", HandleAsync);
-        return routes;
-    }
+    public static RouteHandlerBuilder MapBackendHealth(this IEndpointRouteBuilder routes) => routes.MapGet("/health", HandleAsync);
 
     private static async Task<IResult> HandleAsync(IConfiguration configuration, IHttpClientFactory clients, CancellationToken ct)
     {
