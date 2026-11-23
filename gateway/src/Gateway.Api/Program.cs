@@ -1,0 +1,37 @@
+using Gateway.Api.Features.Health;
+using Gateway.Api.Features.Routing;
+using Yarp.ReverseProxy.Forwarder;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// The routes and the backends' addresses are configuration (appsettings.json, "ReverseProxy"); any of them can be set by an environment
+// variable such as ReverseProxy__Clusters__auth__Destinations__d1__Address.
+builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
+builder.Services.AddHttpClient(BackendHealth.ClientName, client => client.Timeout = BackendHealth.Timeout);
+
+var app = builder.Build();
+
+// An unexpected error is a plain problem: nothing about the backend, no exception text.
+app.UseExceptionHandler(errors => errors.Run(async http => await Problem.WriteAsync(http, StatusCodes.Status500InternalServerError, "urn:pptrade:problem:internal", "Something went wrong")));
+app.UseRequestPathGuard();
+
+app.MapGet("/healthz", () => Results.Ok());
+app.MapBackendHealth();
+
+app.MapReverseProxy(proxy =>
+{
+    // what the gateway itself says when a backend is down or too slow: a plain problem, nothing about the backend
+    proxy.Use(async (context, next) =>
+    {
+        await next();
+        if (context.Features.Get<IForwarderErrorFeature>() is { } error && !context.Response.HasStarted)
+        {
+            var timeout = error.Error == ForwarderError.RequestTimedOut;
+            await Problem.WriteAsync(context, timeout ? StatusCodes.Status504GatewayTimeout : StatusCodes.Status502BadGateway, "urn:pptrade:problem:bad-gateway", "The service is not available");
+        }
+    });
+});
+
+app.Run();
+
+public partial class Program;
