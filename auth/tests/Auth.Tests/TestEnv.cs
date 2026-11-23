@@ -6,6 +6,7 @@ using Json.Schema;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using YamlDotNet.RepresentationModel;
 
@@ -114,6 +115,12 @@ public sealed class AuthEnv : IAsyncDisposable
         }
     }
 
+    /// <summary>Every endpoint of the running application and whether it declared itself public on purpose or protected (deny by default).</summary>
+    public IEnumerable<(string Pattern, bool Public, bool Protected)> Endpoints() =>
+        _factory.Services.GetRequiredService<Microsoft.AspNetCore.Routing.EndpointDataSource>().Endpoints
+            .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+            .Select(e => (e.RoutePattern.RawText ?? "", e.Metadata.GetMetadata<Api.Infrastructure.PublicEndpoint>() is not null, e.Metadata.GetMetadata<Api.Infrastructure.ProtectedEndpoint>() is not null));
+
     public async ValueTask DisposeAsync()
     {
         Client.Dispose();
@@ -218,7 +225,7 @@ public static class ContractFiles
 /// <summary>One RSA key pair for the whole test run (made at run time, never committed).</summary>
 public static class TestKeys
 {
-    private static readonly System.Security.Cryptography.RSA Rsa = System.Security.Cryptography.RSA.Create(2048);
+    public static readonly System.Security.Cryptography.RSA Rsa = System.Security.Cryptography.RSA.Create(2048);
 
     public static string PrivatePem { get; } = Rsa.ExportPkcs8PrivateKeyPem();
 

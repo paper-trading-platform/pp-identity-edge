@@ -18,6 +18,9 @@ public static class Problems
     public static IResult Unauthorized(HttpContext http, string type, string title) =>
         Results.Problem(type: type, title: title, statusCode: StatusCodes.Status401Unauthorized, instance: http.Request.Path);
 
+    public static IResult Forbidden(HttpContext http) =>
+        Results.Problem(type: "urn:pptrade:problem:forbidden", title: "You are not allowed to do this", statusCode: StatusCodes.Status403Forbidden, instance: http.Request.Path);
+
     /// <summary>Too many password hashes are running at once (HashGate): the caller may retry shortly.</summary>
     public static IResult Busy(HttpContext http)
     {

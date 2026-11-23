@@ -19,7 +19,7 @@ public static class Register
 
     public static IEndpointRouteBuilder MapRegister(this IEndpointRouteBuilder routes)
     {
-        routes.MapPost("/register", HandleAsync).RequireRateLimiting("register");
+        routes.MapPost("/register", HandleAsync).RequireRateLimiting("register").AllowPublic();
         return routes;
     }
 
