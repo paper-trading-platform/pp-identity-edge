@@ -5,7 +5,6 @@ public static class Problem
 {
     public static async Task WriteAsync(HttpContext http, int status, string type, string title)
     {
-        http.Response.Clear();
         http.Response.StatusCode = status;
         http.Response.ContentType = "application/problem+json";
         await http.Response.WriteAsync($"{{\"type\":\"{type}\",\"title\":\"{title}\",\"status\":{status}}}");

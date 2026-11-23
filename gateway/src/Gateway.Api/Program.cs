@@ -1,3 +1,4 @@
+using Gateway.Api.Features.Cors;
 using Gateway.Api.Features.Health;
 using Gateway.Api.Features.Routing;
 using Yarp.ReverseProxy.Forwarder;
@@ -9,10 +10,15 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
 builder.Services.AddHttpClient(BackendHealth.ClientName, client => client.Timeout = BackendHealth.Timeout);
 
+// CORS: one origin, the dashboard's (Cors:DashboardOrigin). A bad value stops the start; none means no origin is allowed.
+builder.Services.AddDashboardCors(builder.Configuration);
+
 var app = builder.Build();
 
+app.UseRequestId(); // first: every answer, errors and preflights included, carries the id
 // An unexpected error is a plain problem: nothing about the backend, no exception text.
 app.UseExceptionHandler(errors => errors.Run(async http => await Problem.WriteAsync(http, StatusCodes.Status500InternalServerError, "urn:pptrade:problem:internal", "Something went wrong")));
+app.UseDashboardCors(); // a preflight is answered here and never forwarded
 app.UseRequestPathGuard();
 
 app.MapGet("/healthz", () => Results.Ok());

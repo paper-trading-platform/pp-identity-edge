@@ -13,3 +13,8 @@ Scope, strategy, work packages and the gate are in [AGENTS.md](AGENTS.md). Proje
 - `GET /healthz`: the gateway is alive. `GET /health`: every backend asked at once with a 2 s timeout (`/healthz`, or `/status` for the ingestion cluster); `{"status":"ok"|"degraded","backends":{"auth":"up",...}}`, 200 or 503, never an address or an error text.
 - A backend that is down or too slow gives a plain 502 or 504 problem (`urn:pptrade:problem:bad-gateway`).
 - `make test` and `make lint` (`dotnet test`, `dotnet format --verify-no-changes`).
+
+## CORS and request id (E12.3)
+- `Cors:DashboardOrigin` (environment variable `Cors__DashboardOrigin`): the one origin allowed to call the gateway from a browser, compared as a whole string with credentials allowed (the refresh cookie). Anything else, `null` and an unset value get no CORS headers. A bad value (a wildcard, a path, a list, another scheme) stops the start. A preflight is answered by the gateway (204) and never forwarded.
+- `X-Request-Id`: a good caller value (8 to 64 of `A-Za-z0-9._-`) is kept, anything else is replaced by a new random id. It goes to the backend, comes back on every answer (errors and preflights too) and is in the log scope.
+- Middleware order: request id, exception handler, CORS, path guard, then the proxy.
