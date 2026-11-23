@@ -3,12 +3,20 @@ using Gateway.Api.Features.Health;
 using Gateway.Api.Features.Routing;
 using Gateway.Api.Features.Security;
 using Yarp.ReverseProxy.Forwarder;
+using Yarp.ReverseProxy.Transforms;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // The routes and the backends' addresses are configuration (appsettings.json, "ReverseProxy"); any of them can be set by an environment
 // variable such as ReverseProxy__Clusters__auth__Destinations__d1__Address.
-builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
+builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy")).AddTransforms(context =>
+    context.AddRequestTransform(transform =>
+    {
+        // what a client says about identity or about the hop before the gateway is never passed on: the backends see the token and nothing else
+        // (X-Forwarded-* are written by the proxy itself below, replacing any value the client sent)
+        foreach (var name in transform.HttpContext.Request.Headers.Keys.Where(IsIdentityHeader).ToArray()) transform.ProxyRequest.Headers.Remove(name);
+        return ValueTask.CompletedTask;
+    }));
 builder.Services.AddHttpClient(BackendHealth.ClientName, client => client.Timeout = BackendHealth.Timeout);
 
 // CORS: one origin, the dashboard's (Cors:DashboardOrigin). A bad value stops the start; none means no origin is allowed.
@@ -48,4 +56,11 @@ app.MapReverseProxy(proxy =>
 
 app.Run();
 
-public partial class Program;
+public partial class Program
+{
+    private static bool IsIdentityHeader(string name) =>
+        name.StartsWith("X-User-", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("X-Auth-", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("X-Internal-Token", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase);
+}

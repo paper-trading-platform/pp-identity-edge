@@ -98,7 +98,7 @@ public class SecurityTests
 
     public static IEnumerable<object[]> BadTokenNames() =>
         new[] { "tampered", "expired", "not yet valid", "wrong audience", "wrong issuer", "another key", "unknown kid", "alg none", "hs256 with the public key", "rs384", "ps256",
-         "no exp", "sub not a guid", "empty sub", "very long", "refresh cookie value", "not a jwt", "two dots", "bearer only" }.Select(n => new object[] { n });
+         "no exp", "sub not a guid", "empty sub", "very long", "refresh cookie value", "not a jwt", "two dots", "bearer only", "tampered payload" }.Select(n => new object[] { n });
 
     private static string BadToken(string name, GatewayEnv env)
     {
@@ -120,12 +120,22 @@ public class SecurityTests
             "no exp" => Tokens.WithoutExp(env.Key, perms),
             "sub not a guid" => Tokens.Create(env.Key, perms, sub: "not-a-guid"),
             "empty sub" => Tokens.Create(env.Key, perms, sub: Guid.Empty.ToString()),
+            "tampered payload" => TamperedPayload(Tokens.Create(env.Key, ["orders:write"])),
             "very long" => new string('a', 20_000),
             "refresh cookie value" => Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32)),
             "not a jwt" => "abc",
             "two dots" => "a.b.c",
             _ => "",
         };
+    }
+
+    // the signature of a token that grants one permission, under a payload that grants the other
+    private static string TamperedPayload(string token)
+    {
+        var parts = token.Split('.');
+        var payload = JsonDocument.Parse(Base64UrlEncoder.Decode(parts[1])).RootElement;
+        var changed = payload.GetRawText().Replace("orders:write", "replay:control", StringComparison.Ordinal);
+        return parts[0] + "." + Base64UrlEncoder.Encode(changed) + "." + parts[2];
     }
 
     private static string Tampered(string token) => token[..^6] + (token[^6..] == "AAAAAA" ? "BBBBBB" : "AAAAAA");
@@ -286,5 +296,117 @@ public class SecurityTests
         env.Jwks.Keys = [weak.Jwk()];
         using var client = env.Anonymous();
         Assert.Equal(401, (await SendAsync(client, Request("GET", "/api/ledger/account", Tokens.Create(weak, ["orders:write"])))).Status);
+    }
+
+    // ---- found by the fresh-context review of E12.2 ----
+
+    [Fact]
+    public async Task Requests_that_arrive_while_the_key_set_is_being_fetched_all_wait_for_it_and_are_judged_with_the_new_keys()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false);
+        env.Jwks.Delay = TimeSpan.FromMilliseconds(600); // a slow auth at the first fetch: a cold start
+        using var client = env.Anonymous();
+        var token = Tokens.Create(env.Key, ["orders:write"]);
+        var answers = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => SendAsync(client, Request("GET", "/api/ledger/account", token))));
+        Assert.All(answers, a => Assert.Equal(200, a.Status));
+        Assert.Equal(1, env.Jwks.Fetches);
+    }
+
+    [Fact]
+    public async Task Requests_during_a_rotation_are_all_accepted_with_one_fetch()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false);
+        using var client = env.Anonymous();
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/ledger/account", Tokens.Create(env.Key, ["orders:write"])))).Status);
+        using var next = new TestKey();
+        env.Jwks.Keys = [next.Jwk(), env.Key.Jwk()];
+        env.Jwks.Delay = TimeSpan.FromMilliseconds(500);
+        await Task.Delay(1200);
+        var token = Tokens.Create(next, ["orders:write"]);
+        var answers = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => SendAsync(client, Request("GET", "/api/ledger/account", token))));
+        Assert.All(answers, a => Assert.Equal(200, a.Status));
+        Assert.Equal(2, env.Jwks.Fetches);
+    }
+
+    [Fact]
+    public async Task A_client_that_leaves_during_the_fetch_does_not_cancel_it_or_use_up_the_throttle()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false, settings: new Dictionary<string, string?> { ["Auth:JwksMinRefreshSeconds"] = "30" });
+        env.Jwks.Delay = TimeSpan.FromMilliseconds(800);
+        using var client = env.Anonymous();
+        var token = Tokens.Create(env.Key, ["orders:write"]);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await client.SendAsync(Request("GET", "/api/ledger/account", token), cancel.Token));
+        await Task.Delay(1200); // the fetch finished on its own
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/ledger/account", token))).Status); // and the next request needs no second fetch
+        Assert.Equal(1, env.Jwks.Fetches);
+    }
+
+    [Fact]
+    public async Task A_key_set_that_never_finishes_is_cut_off_and_does_not_hold_the_other_requests()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false, settings: new Dictionary<string, string?> { ["Auth:JwksFetchTimeoutSeconds"] = "1" });
+        env.Jwks.Delay = TimeSpan.FromSeconds(4);
+        using var client = env.Anonymous();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var answer = await SendAsync(client, Request("GET", "/api/ledger/account", Tokens.Create(env.Key, ["orders:write"])));
+        Assert.Equal(401, answer.Status);
+        Assert.True(clock.Elapsed.TotalSeconds < 3, clock.Elapsed.ToString());
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/market/instruments"))).Status); // public routes never wait
+    }
+
+    [Fact]
+    public async Task Old_keys_serve_for_one_more_cache_lifetime_while_auth_is_down_and_then_nothing_does()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false, settings: new Dictionary<string, string?> { ["Auth:JwksCacheSeconds"] = "2" });
+        using var client = env.Anonymous();
+        var token = Tokens.Create(env.Key, ["orders:write"]);
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/ledger/account", token))).Status);
+        env.Jwks.Failing = true;
+        await Task.Delay(2300); // the cache has run out, auth is down: the old keys still serve during the grace
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/ledger/account", token))).Status);
+        await Task.Delay(2300); // beyond two cache lifetimes with no fresh keys
+        Assert.Equal(401, (await SendAsync(client, Request("GET", "/api/ledger/account", token))).Status);
+    }
+
+    [Fact]
+    public async Task A_public_route_never_waits_for_or_triggers_a_key_fetch()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false);
+        env.Jwks.Delay = TimeSpan.FromSeconds(3);
+        using var client = env.Anonymous();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(200, (await SendAsync(client, Request("GET", "/api/market/instruments", Tokens.Create(env.Key, ["orders:write"], kid: "unknown")))).Status);
+        Assert.True(clock.Elapsed.TotalSeconds < 2, clock.Elapsed.ToString());
+        Assert.Equal(0, env.Jwks.Fetches);
+    }
+
+    [Fact]
+    public async Task What_a_client_claims_about_identity_never_reaches_a_backend_and_the_forwarded_address_is_the_gateways_own()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false);
+        using var client = env.Anonymous();
+        using var request = Request("GET", "/api/ledger/account", Tokens.Create(env.Key, ["orders:write"]));
+        request.Headers.TryAddWithoutValidation("X-User-Id", "someone-else");
+        request.Headers.TryAddWithoutValidation("X-User-Role", "admin");
+        request.Headers.TryAddWithoutValidation("X-Auth-Subject", "someone-else");
+        request.Headers.TryAddWithoutValidation("X-Internal-Token", "secret-service-token");
+        request.Headers.TryAddWithoutValidation("Forwarded", "for=6.6.6.6");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", "6.6.6.6");
+        Assert.Equal(200, (await SendAsync(client, request)).Status);
+        var seen = Assert.Single(env.Backends["ledger"]!.Requests);
+        Assert.DoesNotContain(seen.Headers, h => h.Key.StartsWith("X-User-", StringComparison.OrdinalIgnoreCase) || h.Key.StartsWith("X-Auth-", StringComparison.OrdinalIgnoreCase)
+            || h.Key.Equals("X-Internal-Token", StringComparison.OrdinalIgnoreCase) || h.Key.Equals("Forwarded", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("6.6.6.6", seen.Headers.FirstOrDefault(h => h.Key.Equals("X-Forwarded-For", StringComparison.OrdinalIgnoreCase)).Value ?? "");
+    }
+
+    [Fact]
+    public async Task A_key_with_a_tiny_exponent_is_not_used()
+    {
+        await using var env = await GatewayEnv.CreateAsync(withDefaultToken: false);
+        var p = env.Key.Rsa.ExportParameters(false);
+        env.Jwks.Keys = [new { kty = "RSA", use = "sig", alg = "RS256", kid = env.Key.Kid, n = Base64UrlEncoder.Encode(p.Modulus), e = Base64UrlEncoder.Encode(new byte[] { 3 }) }];
+        using var client = env.Anonymous();
+        Assert.Equal(401, (await SendAsync(client, Request("GET", "/api/ledger/account", Tokens.Create(env.Key, ["orders:write"])))).Status);
     }
 }

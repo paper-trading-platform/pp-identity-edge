@@ -54,6 +54,9 @@ public sealed class FakeJwks : IAsyncDisposable
 
     public bool Failing { get; set; }
 
+    /// <summary>Holds every answer back this long (a slow auth).</summary>
+    public TimeSpan Delay { get; set; }
+
     public object[] Keys { get; set; } = [];
 
     public static async Task<FakeJwks> StartAsync(params TestKey[] keys)
@@ -63,9 +66,10 @@ public sealed class FakeJwks : IAsyncDisposable
         builder.Logging.ClearProviders();
         var app = builder.Build();
         FakeJwks? self = null;
-        app.MapGet("/.well-known/jwks.json", () =>
+        app.MapGet("/.well-known/jwks.json", async () =>
         {
             Interlocked.Increment(ref self!._fetches);
+            if (self.Delay > TimeSpan.Zero) await Task.Delay(self.Delay);
             return self.Failing ? Results.StatusCode(500) : Results.Json(new { keys = self.Keys });
         });
         await app.StartAsync();

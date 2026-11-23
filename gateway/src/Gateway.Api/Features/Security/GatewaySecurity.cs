@@ -26,7 +26,11 @@ public static class GatewaySecurity
         var url = configuration["Auth:JwksUrl"] ?? "http://auth:8080/.well-known/jwks.json";
         var cache = TimeSpan.FromSeconds(Seconds(configuration["Auth:JwksCacheSeconds"], 300));
         var minRefresh = TimeSpan.FromSeconds(Seconds(configuration["Auth:JwksMinRefreshSeconds"], 30));
-        services.AddSingleton(sp => new JwksKeyStore(url, new HttpClient { Timeout = TimeSpan.FromSeconds(5) }, sp.GetRequiredService<TimeProvider>(), cache, minRefresh, sp.GetRequiredService<ILogger<JwksKeyStore>>()));
+        var fetchTimeout = TimeSpan.FromSeconds(Seconds(configuration["Auth:JwksFetchTimeoutSeconds"], 5));
+        services.AddSingleton(sp => new JwksKeyStore(
+            url,
+            new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(30) },
+            sp.GetRequiredService<TimeProvider>(), cache, minRefresh, fetchTimeout, sp.GetRequiredService<ILogger<JwksKeyStore>>()));
         services.AddSingleton(TimeProvider.System);
 
         services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
@@ -50,6 +54,12 @@ public static class GatewaySecurity
             {
                 OnMessageReceived = async context =>
                 {
+                    // a public route ignores the token altogether: it neither needs the keys nor waits for them
+                    if (context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+                    {
+                        context.NoResult();
+                        return;
+                    }
                     var header = context.Request.Headers.Authorization;
                     if (header.Count != 1 || header[0] is not { } value || !value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return; // no token: a challenge for non-public routes
                     var token = value["Bearer ".Length..].Trim();

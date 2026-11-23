@@ -7,52 +7,42 @@ namespace Gateway.Api.Features.Security;
 /// Auth's public signing keys, fetched from the one configured URL and cached. A cache never lasts forever (a rotation would then break
 /// every request): it is used for `cacheLifetime`, and a token whose `kid` is not in it makes the store look again, but at most once per
 /// `minRefresh`, so a flood of random key ids cannot make the gateway hammer auth. A key is accepted only if it is an RSA signing key of at
-/// least 2048 bits with a `kid`. If auth cannot be reached the last keys are kept for at most `MaxStale`, then there are none and every
-/// token is refused (fail closed). Only the public members are read; nothing here logs a key or a token.
+/// least 2048 bits with a `kid` and an exponent of at least 65537.
+///
+/// The fetch runs on its own, with its own timeout over headers and body, so a client that disconnects cannot cancel it or use up the
+/// throttle, and every request that arrives while it runs waits for it and is judged with the new keys. If auth cannot be reached the old
+/// keys serve for one more cache lifetime at most (a grace for a short outage), then there are none and every token is refused (fail
+/// closed). Only the public members are read; nothing here logs a key or a token.
 /// </summary>
-public sealed class JwksKeyStore(string url, HttpClient http, TimeProvider clock, TimeSpan cacheLifetime, TimeSpan minRefresh, ILogger<JwksKeyStore> log)
+public sealed class JwksKeyStore(string url, HttpClient http, TimeProvider clock, TimeSpan cacheLifetime, TimeSpan minRefresh, TimeSpan fetchTimeout, ILogger<JwksKeyStore> log)
 {
-    public static readonly TimeSpan MaxStale = TimeSpan.FromHours(1);
     private const int MaxKeys = 10;
     private const int MaxDocumentBytes = 64 * 1024;
 
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _lock = new();
     private volatile IReadOnlyList<SecurityKey> _keys = [];
+    private Task? _inflight;
     private DateTimeOffset _fetchedAt = DateTimeOffset.MinValue;
     private DateTimeOffset _attemptedAt = DateTimeOffset.MinValue;
 
     /// <summary>The keys as of now, without any I/O: what the token validation uses.</summary>
     public IReadOnlyList<SecurityKey> Current => _keys;
 
-    /// <summary>Makes sure the keys are fresh enough to judge a token with this `kid`; refetches when they are old or the `kid` is unknown.</summary>
-    public async Task EnsureFreshAsync(string? kid, CancellationToken ct)
+    /// <summary>Makes sure the keys are fresh enough to judge a token with this `kid`: waits for a fetch under way, or starts one when the keys are old or the `kid` is unknown (never more often than the minimum interval).</summary>
+    public Task EnsureFreshAsync(string? kid, CancellationToken ct)
     {
-        if (!NeedsRefresh(kid)) return;
-        await _gate.WaitAsync(ct);
-        try
+        Task wait;
+        lock (_lock)
         {
-            if (!NeedsRefresh(kid)) return; // another request just did it
-            _attemptedAt = clock.GetUtcNow();
-            try
+            if (_inflight is not null) wait = _inflight; // a fetch is running: join it, and be judged with what it brings
+            else if (NeedsRefresh(kid))
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                response.EnsureSuccessStatusCode();
-                var bytes = await ReadLimitedAsync(response, ct);
-                _keys = Parse(bytes);
-                _fetchedAt = _attemptedAt;
+                _attemptedAt = clock.GetUtcNow();
+                wait = _inflight = Task.Run(FetchAsync, CancellationToken.None); // not tied to this caller
             }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException or System.Text.Json.JsonException or ArgumentException or FormatException)
-            {
-                if (e is TaskCanceledException && ct.IsCancellationRequested) throw;
-                log.LogWarning("the key set of auth could not be fetched ({Type})", e.GetType().Name); // the type only: a message could name the address
-                if (clock.GetUtcNow() - _fetchedAt > MaxStale) _keys = [];
-            }
+            else return Task.CompletedTask;
         }
-        finally
-        {
-            _gate.Release();
-        }
+        return wait.WaitAsync(ct); // the caller may leave; the fetch goes on
     }
 
     private bool NeedsRefresh(string? kid)
@@ -62,6 +52,36 @@ public sealed class JwksKeyStore(string url, HttpClient http, TimeProvider clock
         if (_keys.Count == 0) return true;
         if (now - _fetchedAt >= cacheLifetime) return true;
         return kid is not null && !_keys.Any(k => k.KeyId == kid);
+    }
+
+    private async Task FetchAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(fetchTimeout); // covers the headers and the body
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            var keys = Parse(await ReadLimitedAsync(response, timeout.Token));
+            lock (_lock)
+            {
+                _keys = keys;
+                _fetchedAt = clock.GetUtcNow();
+            }
+        }
+        catch (Exception e)
+        {
+            // whatever went wrong (a refusal, a timeout, a reset body, bad JSON) is the same for the caller: the old keys stay for a while
+            log.LogWarning("the key set of auth could not be fetched ({Type})", e.GetType().Name); // the type only: a message could name the address
+            lock (_lock)
+            {
+                if (clock.GetUtcNow() - _fetchedAt > cacheLifetime + cacheLifetime) _keys = [];
+            }
+        }
+        finally
+        {
+            lock (_lock) _inflight = null;
+        }
     }
 
     private static async Task<byte[]> ReadLimitedAsync(HttpResponseMessage response, CancellationToken ct)
@@ -89,8 +109,10 @@ public sealed class JwksKeyStore(string url, HttpClient http, TimeProvider clock
             if (jwk.Use is not null && jwk.Use != "sig") continue;
             if (jwk.Alg is not null && jwk.Alg != SecurityAlgorithms.RsaSha256) continue;
             var modulus = Base64UrlEncoder.DecodeBytes(jwk.N);
+            var exponent = Base64UrlEncoder.DecodeBytes(jwk.E);
             if (modulus.Length * 8 < 2048) continue; // a weak key is no key
-            keys.Add(new RsaSecurityKey(new RSAParameters { Modulus = modulus, Exponent = Base64UrlEncoder.DecodeBytes(jwk.E) }) { KeyId = jwk.Kid });
+            if (new System.Numerics.BigInteger(exponent, isUnsigned: true, isBigEndian: true) < 65537) continue; // a tiny public exponent is no key either
+            keys.Add(new RsaSecurityKey(new RSAParameters { Modulus = modulus, Exponent = exponent }) { KeyId = jwk.Kid });
         }
         return keys;
     }
