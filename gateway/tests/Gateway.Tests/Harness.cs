@@ -69,49 +69,72 @@ public sealed class FakeBackend : IAsyncDisposable
     }
 }
 
-/// <summary>The real gateway with its four backends replaced by fake ones (or by an address nobody listens on).</summary>
+/// <summary>The real gateway with its four backends replaced by fake ones (or by an address nobody listens on) and a fake key-set server.</summary>
 public sealed class GatewayEnv : IAsyncDisposable
 {
     public static readonly string[] Clusters = ["auth", "market-data", "ledger", "ingestion"];
 
-    private GatewayEnv(WebApplicationFactory<Program> factory, Dictionary<string, FakeBackend?> backends)
+    private GatewayEnv(WebApplicationFactory<Program> factory, Dictionary<string, FakeBackend?> backends, FakeJwks jwks, TestKey key, string? defaultToken)
     {
         Factory = factory;
         Backends = backends;
+        Jwks = jwks;
+        Key = key;
+        DefaultToken = defaultToken;
         Client = factory.CreateClient();
+        if (defaultToken is not null) Client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + defaultToken);
     }
 
     public WebApplicationFactory<Program> Factory { get; }
 
     public Dictionary<string, FakeBackend?> Backends { get; }
 
+    public FakeJwks Jwks { get; }
+
+    /// <summary>The key auth "publishes" and signs the test tokens with.</summary>
+    public TestKey Key { get; }
+
+    /// <summary>A token with every permission, sent by <see cref="Client"/> and <see cref="RawAsync"/> unless the test asks for none.</summary>
+    public string? DefaultToken { get; }
+
+    /// <summary>The client sends <see cref="DefaultToken"/> (a user with both permissions) unless the environment was made without it.</summary>
     public HttpClient Client { get; }
 
-    public static async Task<GatewayEnv> CreateAsync(IEnumerable<string>? absent = null, IDictionary<string, string?>? settings = null)
+    public static async Task<GatewayEnv> CreateAsync(IEnumerable<string>? absent = null, IDictionary<string, string?>? settings = null, bool withDefaultToken = true)
     {
         var missing = (absent ?? []).ToHashSet();
         var backends = new Dictionary<string, FakeBackend?>();
         foreach (var name in Clusters) backends[name] = missing.Contains(name) ? null : await FakeBackend.StartAsync(name);
+        var key = new TestKey();
+        var jwks = await FakeJwks.StartAsync(key);
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
             foreach (var (name, backend) in backends)
             {
                 b.UseSetting($"ReverseProxy:Clusters:{name}:Destinations:d1:Address", backend?.Address ?? "http://127.0.0.1:1");
             }
-            foreach (var (key, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(key, value);
+            b.UseSetting("Auth:JwksUrl", jwks.Url);
+            b.UseSetting("Auth:JwksMinRefreshSeconds", "1");
+            foreach (var (k, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(k, value);
         });
-        return new GatewayEnv(factory, backends);
+        var token = withDefaultToken ? Tokens.Create(key, ["orders:write", "replay:control"], ["trader", "admin"]) : null;
+        return new GatewayEnv(factory, backends, jwks, key, token);
     }
 
     public IEnumerable<Seen> Everything() => Backends.Values.Where(b => b is not null).SelectMany(b => b!.Requests);
 
+    /// <summary>A new client that sends no Authorization header.</summary>
+    public HttpClient Anonymous() => Factory.CreateClient();
+
     /// <summary>Sends a request whose path is exactly as given (no client-side normalisation of dot segments or escapes).</summary>
-    public async Task<(int Status, string Body)> RawAsync(string method, string rawPath)
+    public async Task<(int Status, string Body)> RawAsync(string method, string rawPath, string? token = null)
     {
         var context = await Factory.Server.SendAsync(c =>
         {
             c.Request.Method = method;
             c.Request.Path = new PathString(rawPath);
+            var bearer = token ?? DefaultToken;
+            if (bearer is not null) c.Request.Headers.Authorization = "Bearer " + bearer;
         });
         using var reader = new StreamReader(context.Response.Body);
         return (context.Response.StatusCode, await reader.ReadToEndAsync());
@@ -122,6 +145,8 @@ public sealed class GatewayEnv : IAsyncDisposable
         Client.Dispose();
         await Factory.DisposeAsync();
         foreach (var backend in Backends.Values) if (backend is not null) await backend.DisposeAsync();
+        await Jwks.DisposeAsync();
+        Key.Dispose();
     }
 }
 
@@ -138,6 +163,38 @@ public static class Contracts
             if (File.Exists(umbrella)) return Path.GetFullPath(umbrella);
         }
         throw new FileNotFoundException("contract file not found: " + relative);
+    }
+
+    /// <summary>What the contract says an operation needs: `anonymous` (security: [] or the refresh cookie), `authenticated` or `perm:&lt;name&gt;`.</summary>
+    public static IEnumerable<(string Method, string Path, string Access)> OperationsWithAccess(string file)
+    {
+        var yaml = new YamlStream();
+        using (var reader = new StringReader(File.ReadAllText(Find("contracts/openapi/" + file)))) yaml.Load(reader);
+        var root = (YamlMappingNode)yaml.Documents[0].RootNode;
+        var prefix = ((YamlScalarNode)((YamlMappingNode)((YamlSequenceNode)root.Children["servers"]).Children[0]).Children["url"]).Value!.TrimEnd('/');
+        var topLevel = root.Children.TryGetValue("security", out var top) ? Access((YamlSequenceNode)top) : "authenticated";
+        foreach (var (key, value) in (YamlMappingNode)root.Children["paths"])
+        {
+            var item = (YamlMappingNode)value;
+            if (item.Children.ContainsKey("servers")) continue;
+            foreach (var (member, operation) in item.Children)
+            {
+                var name = ((YamlScalarNode)member).Value!;
+                if (name is not ("get" or "post" or "put" or "delete" or "patch")) continue;
+                var op = (YamlMappingNode)operation;
+                var access = op.Children.TryGetValue("security", out var own) ? Access((YamlSequenceNode)own) : topLevel;
+                yield return (name.ToUpperInvariant(), prefix + ((YamlScalarNode)key).Value, access);
+            }
+        }
+    }
+
+    private static string Access(YamlSequenceNode security)
+    {
+        if (security.Children.Count == 0) return "anonymous";
+        var requirement = (YamlMappingNode)security.Children[0];
+        if (requirement.Children.ContainsKey("refreshCookie")) return "anonymous"; // the cookie is checked by auth, not by the gateway
+        var scopes = (YamlSequenceNode)requirement.Children["bearer"];
+        return scopes.Children.Count == 0 ? "authenticated" : "perm:" + ((YamlScalarNode)scopes.Children[0]).Value;
     }
 
     /// <summary>Every (method, full path with the server prefix) of an OpenAPI file; a path with its own `servers` entry is left out.</summary>

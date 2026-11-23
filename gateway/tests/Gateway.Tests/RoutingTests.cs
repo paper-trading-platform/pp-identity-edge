@@ -52,13 +52,13 @@ public class RoutingTests
         {
             Content = new StringContent("{\"symbol\":\"BTCUSDT\",\"qty\":\"1\"}", System.Text.Encoding.UTF8, "application/json"),
         };
-        request.Headers.TryAddWithoutValidation("Authorization", "Bearer abc.def.ghi");
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + env.DefaultToken);
         using var response = await env.Client.SendAsync(request);
         Assert.Equal(200, (int)response.StatusCode);
         var seen = Assert.Single(env.Backends["ledger"]!.Requests);
         Assert.Equal("/orders?dryRun=false&x=a%20b", seen.PathAndQuery);
         Assert.Equal("{\"symbol\":\"BTCUSDT\",\"qty\":\"1\"}", seen.Body);
-        Assert.Equal("Bearer abc.def.ghi", seen.Authorization);
+        Assert.Equal("Bearer " + env.DefaultToken, seen.Authorization);
     }
 
     [Fact]

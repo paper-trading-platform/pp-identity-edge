@@ -1,6 +1,7 @@
 using Gateway.Api.Features.Cors;
 using Gateway.Api.Features.Health;
 using Gateway.Api.Features.Routing;
+using Gateway.Api.Features.Security;
 using Yarp.ReverseProxy.Forwarder;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -13,6 +14,9 @@ builder.Services.AddHttpClient(BackendHealth.ClientName, client => client.Timeou
 // CORS: one origin, the dashboard's (Cors:DashboardOrigin). A bad value stops the start; none means no origin is allowed.
 builder.Services.AddDashboardCors(builder.Configuration);
 
+// Token and permission checks: each route names its policy, a route with none is refused (docs/wp/E12.2.md).
+builder.Services.AddGatewaySecurity(builder.Configuration);
+
 var app = builder.Build();
 
 app.UseRequestId(); // first: every answer, errors and preflights included, carries the id
@@ -20,9 +24,13 @@ app.UseRequestId(); // first: every answer, errors and preflights included, carr
 app.UseExceptionHandler(errors => errors.Run(async http => await Problem.WriteAsync(http, StatusCodes.Status500InternalServerError, "urn:pptrade:problem:internal", "Something went wrong")));
 app.UseDashboardCors(); // a preflight is answered here and never forwarded
 app.UseRequestPathGuard();
+app.UseGatewaySecurity();
 
-app.MapGet("/healthz", () => Results.Ok());
-app.MapBackendHealth();
+app.MapGet("/healthz", () => Results.Ok()).AllowAnonymous();
+app.MapBackendHealth().AllowAnonymous();
+
+// Anything no route matches is a plain 404 for everybody (and nothing is forwarded); without this the deny-by-default policy would answer 401 or 403.
+app.MapFallback("{**path}", http => Problem.WriteAsync(http, StatusCodes.Status404NotFound, "urn:pptrade:problem:not-found", "There is nothing here")).AllowAnonymous();
 
 app.MapReverseProxy(proxy =>
 {
