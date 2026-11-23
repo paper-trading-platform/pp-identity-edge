@@ -58,6 +58,8 @@ public sealed class TokenValidator
         {
             var result = await _handler.ValidateTokenAsync(token, _parameters);
             if (!result.IsValid || result.SecurityToken is not JsonWebToken jwt) return null;
+            // belt and braces: the lifetime validator above already refuses a token with no `exp` (a test proves it); this keeps that true if the library changes
+            if (!jwt.TryGetPayloadValue<long>("exp", out _) || jwt.ValidTo == DateTime.MinValue) return null;
             if (!jwt.TryGetPayloadValue<string>("sub", out var sub) || !Guid.TryParseExact(sub, "D", out var userId) || userId == Guid.Empty) return null;
             return new Principal(userId, ReadPerms(jwt));
         }

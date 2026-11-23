@@ -115,6 +115,7 @@ app.UseExceptionHandler(errors => errors.Run(async http =>
 }));
 if (!string.IsNullOrWhiteSpace(app.Configuration["AUTH_TRUSTED_PROXIES"])) app.UseForwardedHeaders();
 app.UseRateLimiter();
+app.UseDenyUnmarkedEndpoints();
 
 app.MapGet("/healthz", () => Results.Ok()).AllowPublic();
 app.MapRegister();

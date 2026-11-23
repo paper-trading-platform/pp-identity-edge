@@ -24,6 +24,23 @@ public static class Authz
     public static TBuilder RequirePermission<TBuilder>(this TBuilder builder, string permission) where TBuilder : IEndpointConventionBuilder =>
         builder.Protect(permission);
 
+    /// <summary>
+    /// Deny by default at run time: a request that reaches an endpoint with neither marker gets a 500 problem (it is a programming error, and
+    /// nothing of the endpoint runs). Put it after routing (the implicit routing of a WebApplication is enough).
+    /// </summary>
+    public static IApplicationBuilder UseDenyUnmarkedEndpoints(this IApplicationBuilder app) =>
+        app.Use(async (http, next) =>
+        {
+            var endpoint = http.GetEndpoint();
+            if (endpoint is not null && endpoint.Metadata.GetMetadata<PublicEndpoint>() is null && endpoint.Metadata.GetMetadata<ProtectedEndpoint>() is null)
+            {
+                http.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                await Problems.Internal(http).ExecuteAsync(http);
+                return;
+            }
+            await next();
+        });
+
     /// <summary>The caller of a protected endpoint, or null when the endpoint is not protected.</summary>
     public static Principal? GetPrincipal(this HttpContext http) => http.Items.TryGetValue(PrincipalKey, out var p) ? p as Principal : null;
 

@@ -113,7 +113,77 @@ public class PermissionTests : IAsyncLifetime
     public async Task A_token_a_little_past_its_end_is_accepted_within_the_clock_skew_and_refused_beyond()
     {
         Assert.Equal(200, await StatusAsync("/any/thing", TestTokens.Create(User, [], age: TimeSpan.FromMinutes(15) + TimeSpan.FromSeconds(10)))); // 10 s late
+        Assert.Equal(401, await StatusAsync("/any/thing", TestTokens.Create(User, [], age: TimeSpan.FromMinutes(15) + TimeSpan.FromSeconds(45)))); // 45 s late: beyond 30 s
         Assert.Equal(401, await StatusAsync("/any/thing", TestTokens.Create(User, [], age: TimeSpan.FromMinutes(15) + TimeSpan.FromSeconds(90)))); // 90 s late
+    }
+
+    // ---- found by the fresh-context review of E1.4 ----
+
+    [Fact]
+    public async Task A_token_that_is_not_valid_yet_is_refused_beyond_the_skew()
+    {
+        Assert.Equal(200, await StatusAsync("/any/thing", TestTokens.Create(User, [], age: TimeSpan.FromSeconds(-10)))); // 10 s early: within the skew
+        Assert.Equal(401, await StatusAsync("/any/thing", TestTokens.Create(User, [], age: TimeSpan.FromMinutes(-5)))); // not before, 5 minutes ahead
+    }
+
+    [Fact]
+    public async Task A_token_without_exp_or_with_a_missing_or_empty_sub_is_refused()
+    {
+        // signed by hand: the library would add an `exp` of its own
+        var kid = JwtKeys.TryLoad(TestKeys.PrivatePem, out _)!.Kid;
+        var signingInput = Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}") + "."
+            + Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode("{\"sub\":\"" + User + "\",\"iss\":\"pptrade-auth\",\"aud\":\"pptrade\"}");
+        var noExp = signingInput + "." + Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(
+            TestKeys.Rsa.SignData(System.Text.Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        Assert.False(new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(noExp).TryGetPayloadValue<long>("exp", out _)); // the token really has none
+        Assert.Equal(401, await StatusAsync("/any/thing", noExp));
+        Assert.Equal(401, await StatusAsync("/any/thing", TestTokensRaw.WithClaim(User, "sub", Guid.Empty.ToString())));
+        Assert.Equal(401, await StatusAsync("/any/thing", TestTokensRaw.WithClaim(User, "sub", "")));
+        Assert.Equal(401, await StatusAsync("/any/thing", TestTokensRaw.WithClaim(User, "sub", User.ToString("N")))); // a GUID, but not in the form the service issues
+    }
+
+    [Theory]
+    [InlineData("RS384")]
+    [InlineData("PS256")]
+    public async Task Only_rs256_is_accepted_even_when_signed_with_the_real_key(string algorithm)
+    {
+        var key = new Microsoft.IdentityModel.Tokens.RsaSecurityKey(TestKeys.Rsa) { KeyId = JwtKeys.TryLoad(TestKeys.PrivatePem, out _)!.Kid };
+        var now = DateTime.UtcNow;
+        var token = new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler().CreateToken(new Microsoft.IdentityModel.Tokens.SecurityTokenDescriptor
+        {
+            Issuer = "pptrade-auth",
+            Audience = "pptrade",
+            NotBefore = now,
+            Expires = now.AddMinutes(15),
+            Claims = new Dictionary<string, object> { ["sub"] = User.ToString(), ["perms"] = new[] { "replay:control" } },
+            SigningCredentials = new Microsoft.IdentityModel.Tokens.SigningCredentials(key, algorithm),
+        });
+        Assert.Equal(401, await StatusAsync("/admin/thing", token));
+    }
+}
+
+// The run-time half of deny by default: an endpoint nobody marked is refused, whatever the tests say.
+public class DenyUnmarkedTests
+{
+    [Fact]
+    public async Task An_endpoint_with_neither_marker_is_a_500_and_marked_ones_are_not_affected()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddSingleton(sp => JwtKeys.TryLoad(TestKeys.PrivatePem, out _)!);
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<TokenValidator>();
+        await using var app = builder.Build();
+        app.UseDenyUnmarkedEndpoints();
+        app.MapGet("/forgotten", () => Results.Ok("secret"));
+        app.MapGet("/open", () => Results.Ok("open")).AllowPublic();
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        using var forgotten = await client.GetAsync("/forgotten");
+        Assert.Equal(500, (int)forgotten.StatusCode);
+        Assert.DoesNotContain("secret", await forgotten.Content.ReadAsStringAsync());
+        Assert.Equal(200, (int)(await client.GetAsync("/open")).StatusCode);
+        Assert.Equal(404, (int)(await client.GetAsync("/nothing-here")).StatusCode);
     }
 }
 
