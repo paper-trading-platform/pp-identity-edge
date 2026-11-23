@@ -64,6 +64,8 @@ public sealed class AuthEnv : IAsyncDisposable
 
     public HttpClient Client { get; }
 
+    public IServiceProvider Services => _factory.Services;
+
     public static async Task<AuthEnv> CreateAsync(PostgresFixture pg, IDictionary<string, string?>? settings = null)
     {
         var cs = await pg.NewDatabaseAsync();

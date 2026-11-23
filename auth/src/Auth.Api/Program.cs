@@ -4,6 +4,8 @@ using Auth.Api.Features.Accounts.GetMe;
 using Auth.Api.Features.Accounts.Register;
 using Auth.Api.Features.Keys.GetPublicKeys;
 using Auth.Api.Features.Tokens.Login;
+using Auth.Api.Features.Tokens.Logout;
+using Auth.Api.Features.Tokens.Refresh;
 using Auth.Api.Infrastructure;
 using Auth.Api.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Diagnostics;
@@ -52,6 +54,17 @@ builder.Services.AddRateLimiter(options =>
             ClientKey.For(http.Connection.RemoteIpAddress),
             _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
     });
+    // POST /refresh and POST /logout: a fixed window per client address (AUTH_REFRESH_RATE_PER_MINUTE and AUTH_LOGOUT_RATE_PER_MINUTE, default 30).
+    foreach (var (policy, setting) in new[] { ("refresh", "AUTH_REFRESH_RATE_PER_MINUTE"), ("logout", "AUTH_LOGOUT_RATE_PER_MINUTE") })
+    {
+        options.AddPolicy(policy, http =>
+        {
+            var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()[setting], out var n) && n > 0 ? n : 30;
+            return RateLimitPartition.GetFixedWindowLimiter(
+                ClientKey.For(http.Connection.RemoteIpAddress),
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+        });
+    }
     options.AddPolicy("register", http =>
     {
         var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()["AUTH_REGISTER_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 10;
@@ -68,6 +81,7 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenIssuer>();
 builder.Services.AddSingleton<TokenValidator>();
+builder.Services.AddHostedService<RefreshTokenPruner>();
 builder.Services.AddSingleton(sp => new EmailRateLimiter(
     int.TryParse(sp.GetRequiredService<IConfiguration>()["AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE"], out var n) && n > 0 ? n : 5,
     sp.GetRequiredService<TimeProvider>()));
@@ -120,6 +134,8 @@ app.UseDenyUnmarkedEndpoints();
 app.MapGet("/healthz", () => Results.Ok()).AllowPublic();
 app.MapRegister();
 app.MapLogin();
+app.MapRefresh();
+app.MapLogout();
 app.MapGetPublicKeys();
 app.MapGetMe();
 
