@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Auth.Api.Infrastructure;
 using Auth.Tests.Persistence;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
@@ -64,6 +65,15 @@ public partial class StreamTicketTests(PostgresFixture pg)
         Assert.Equal(201, (await env.PostJsonAsync("/register", JsonSerializer.Serialize(new { email, password }))).Status);
         var login = await env.PostJsonAsync("/login", JsonSerializer.Serialize(new { email, password }));
         return (login.Body.GetProperty("userId").GetGuid(), login.Body.GetProperty("accessToken").GetString()!);
+    }
+
+    private static async Task<(Guid Id, string First, string Second)> SignInTwiceAsync(AuthEnv env, string email)
+    {
+        var password = NewPassword();
+        Assert.Equal(201, (await env.PostJsonAsync("/register", JsonSerializer.Serialize(new { email, password }))).Status);
+        var a = await env.PostJsonAsync("/login", JsonSerializer.Serialize(new { email, password }));
+        var b = await env.PostJsonAsync("/login", JsonSerializer.Serialize(new { email, password }));
+        return (a.Body.GetProperty("userId").GetGuid(), a.Body.GetProperty("accessToken").GetString()!, b.Body.GetProperty("accessToken").GetString()!);
     }
 
     private static async Task<HttpResponseMessage> PostTicketAsync(AuthEnv env, string? bearer, string? body = null, IDictionary<string, string>? headers = null)
@@ -165,7 +175,7 @@ public partial class StreamTicketTests(PostgresFixture pg)
     {
         var (env, redis) = await StartAsync(new Dictionary<string, string?> { ["AUTH_TICKET_RATE_PER_MINUTE"] = "3" });
         await using var _ = env;
-        var (_, first) = await SignInAsync(env, "limit1@example.test");
+        var (firstId, first) = await SignInAsync(env, "limit1@example.test");
         var (_, second) = await SignInAsync(env, "limit2@example.test");
         var statuses = new List<int>();
         for (var i = 0; i < 5; i++) statuses.Add((int)(await PostTicketAsync(env, first)).StatusCode);
@@ -175,7 +185,35 @@ public partial class StreamTicketTests(PostgresFixture pg)
         Assert.True(limited.Headers.RetryAfter is not null);
         Assert.DoesNotContain("tk_", await limited.Content.ReadAsStringAsync());
         Assert.Equal(201, (int)(await PostTicketAsync(env, second)).StatusCode); // another user is not limited by the first
-        Assert.NotNull(redis);
+        Assert.Contains("no-store", limited.Headers.CacheControl?.ToString());
+        // the denied requests stored nothing: exactly the three allowed tickets belong to the first user
+        var server = (await ConnectionMultiplexer.ConnectAsync(await SharedValkey.AddressAsync())).GetServer(await SharedValkey.AddressAsync());
+        var mine = 0;
+        foreach (var key in server.Keys(pattern: "stream-ticket:*")) if ((string?)await redis.StringGetAsync(key) == firstId.ToString()) mine++;
+        Assert.Equal(3, mine);
+        // the counter has an expiry (a script that lost its EXPIRE would lock users out for good) and it does not grow with denied requests
+        var ttl = await redis.KeyTimeToLiveAsync("rl:stream-ticket:" + firstId);
+        Assert.NotNull(ttl);
+        Assert.InRange(ttl!.Value.TotalSeconds, 1, 60);
+        // a second token of the same user shares the counter
+        var (twiceId, t1, t2) = await SignInTwiceAsync(env, "limit3@example.test");
+        for (var i = 0; i < 3; i++) Assert.Equal(201, (int)(await PostTicketAsync(env, i % 2 == 0 ? t1 : t2)).StatusCode);
+        Assert.Equal(429, (int)(await PostTicketAsync(env, t2)).StatusCode); // two tokens of one user, one counter
+        Assert.NotEqual(Guid.Empty, twiceId);
+    }
+
+    [Fact]
+    public void Ticket_characters_are_evenly_spread_over_the_62_letters_and_digits()
+    {
+        var counts = new Dictionary<char, int>();
+        for (var i = 0; i < 4000; i++)
+        {
+            foreach (var c in TicketStore.NewTicket()[3..]) counts[c] = counts.GetValueOrDefault(c) + 1;
+        }
+        Assert.Equal(62, counts.Count);
+        var expected = 4000 * 32 / 62.0;
+        var chi = counts.Values.Sum(n => (n - expected) * (n - expected) / expected);
+        Assert.True(chi < 100, "chi-square " + chi); // 61 degrees of freedom: about 61 on average, a skewed alphabet gives several hundred
     }
 
     [Fact]

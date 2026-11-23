@@ -31,6 +31,7 @@ public static class CreateTicket
             return Problems.Unauthorized(http, "urn:pptrade:problem:unauthorized", "Authentication is required");
         }
 
+        var now = clock.GetUtcNow(); // before the store: the stated expiry is never later than the real one
         var limit = int.TryParse(configuration["AUTH_TICKET_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 10;
         try
         {
@@ -50,12 +51,12 @@ public static class CreateTicket
             while (!await store.TryStoreAsync(ticket, caller.UserId) && ++attempts < 3); // a collision is astronomically unlikely, so this never loops twice in practice
             if (attempts >= 3) return Problems.Internal(http);
 
-            var expiresAt = clock.GetUtcNow() + TicketStore.Lifetime;
+            var expiresAt = now + TicketStore.Lifetime;
             return Results.Json(
                 new { ticket, expiresAt = expiresAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture), expiresIn = (int)TicketStore.Lifetime.TotalSeconds },
                 statusCode: StatusCodes.Status201Created);
         }
-        catch (Exception e) when (e is StackExchange.Redis.RedisException or TimeoutException or InvalidOperationException)
+        catch (Exception e) when (e is StackExchange.Redis.RedisException or TimeoutException or InvalidOperationException or ArgumentException)
         {
             // the type only: the message of a Valkey error names the server address
             log.LogWarning("the ticket store failed ({Type}); no ticket was issued", e.GetType().Name);

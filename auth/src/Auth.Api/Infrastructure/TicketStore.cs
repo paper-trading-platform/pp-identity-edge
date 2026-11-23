@@ -76,6 +76,7 @@ public sealed class TicketStore(IConfiguration configuration) : IDisposable
             options.SyncTimeout = 2000;
             options.AsyncTimeout = 2000;
             options.ConnectRetry = 1;
+            options.BacklogPolicy = BacklogPolicy.FailFast; // while Valkey is down a request fails at once instead of waiting for the timeout
             return _connection = ConnectionMultiplexer.ConnectAsync(options);
         }
     }
