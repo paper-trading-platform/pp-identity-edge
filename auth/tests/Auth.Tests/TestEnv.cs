@@ -76,6 +76,9 @@ public sealed class AuthEnv : IAsyncDisposable
         {
             b.UseSetting("AUTH_DB_CONNECTION", cs);
             b.UseSetting("AUTH_REGISTER_RATE_PER_MINUTE", "100000"); // tests that are not about the limit must never hit it
+            b.UseSetting("AUTH_LOGIN_RATE_PER_MINUTE", "100000");
+            b.UseSetting("AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE", "100000");
+            b.UseSetting("AUTH_JWT_PRIVATE_KEY_PEM", TestKeys.PrivatePem);
             foreach (var (key, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(key, value);
             b.ConfigureLogging(l => l.AddProvider(logs));
         });
@@ -209,5 +212,21 @@ public static class ContractFiles
     {
         var result = schema.Evaluate(body, new EvaluationOptions { OutputFormat = OutputFormat.List });
         Assert.True(result.IsValid, JsonSerializer.Serialize(result));
+    }
+}
+
+/// <summary>One RSA key pair for the whole test run (made at run time, never committed).</summary>
+public static class TestKeys
+{
+    private static readonly System.Security.Cryptography.RSA Rsa = System.Security.Cryptography.RSA.Create(2048);
+
+    public static string PrivatePem { get; } = Rsa.ExportPkcs8PrivateKeyPem();
+
+    /// <summary>The public half, for verifying what the service signed.</summary>
+    public static Microsoft.IdentityModel.Tokens.RsaSecurityKey PublicKey()
+    {
+        var pub = System.Security.Cryptography.RSA.Create();
+        pub.ImportRSAPublicKey(Rsa.ExportRSAPublicKey(), out _);
+        return new Microsoft.IdentityModel.Tokens.RsaSecurityKey(pub);
     }
 }
