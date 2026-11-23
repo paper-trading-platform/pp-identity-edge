@@ -1,6 +1,8 @@
 using System.Threading.RateLimiting;
 using Auth.Api.Domain;
+using Auth.Api.Features.Accounts.GetMe;
 using Auth.Api.Features.Accounts.Register;
+using Auth.Api.Features.Keys.GetPublicKeys;
 using Auth.Api.Features.Tokens.Login;
 using Auth.Api.Infrastructure;
 using Auth.Api.Infrastructure.Persistence;
@@ -42,6 +44,14 @@ builder.Services.AddRateLimiter(options =>
             ClientKey.For(http.Connection.RemoteIpAddress),
             _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
     });
+    // GET /.well-known/jwks.json: a fixed window per client address (AUTH_JWKS_RATE_PER_MINUTE, default 60).
+    options.AddPolicy("jwks", http =>
+    {
+        var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()["AUTH_JWKS_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 60;
+        return RateLimitPartition.GetFixedWindowLimiter(
+            ClientKey.For(http.Connection.RemoteIpAddress),
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = limit, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+    });
     options.AddPolicy("register", http =>
     {
         var limit = int.TryParse(http.RequestServices.GetRequiredService<IConfiguration>()["AUTH_REGISTER_RATE_PER_MINUTE"], out var n) && n > 0 ? n : 10;
@@ -53,10 +63,11 @@ builder.Services.AddRateLimiter(options =>
 
 // Tokens: the RSA key is loaded and checked when the first request needs it and, at start, below (a bad key stops the service).
 builder.Services.AddSingleton(sp =>
-    JwtKeys.TryLoad(sp.GetRequiredService<IConfiguration>()["AUTH_JWT_PRIVATE_KEY_PEM"], out _)
+    JwtKeys.TryLoad(sp.GetRequiredService<IConfiguration>()["AUTH_JWT_PRIVATE_KEY_PEM"], sp.GetRequiredService<IConfiguration>()["AUTH_JWT_PREVIOUS_PUBLIC_KEY_PEM"], out _)
     ?? throw new InvalidOperationException("the signing key is not usable"));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenIssuer>();
+builder.Services.AddSingleton<TokenValidator>();
 builder.Services.AddSingleton(sp => new EmailRateLimiter(
     int.TryParse(sp.GetRequiredService<IConfiguration>()["AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE"], out var n) && n > 0 ? n : 5,
     sp.GetRequiredService<TimeProvider>()));
@@ -90,7 +101,7 @@ if (string.IsNullOrWhiteSpace(app.Configuration["AUTH_DB_CONNECTION"]))
 }
 
 // The signing key is checked at start: the name of the variable is printed, never a part of the key.
-if (JwtKeys.TryLoad(app.Configuration["AUTH_JWT_PRIVATE_KEY_PEM"], out var keyError) is null)
+if (JwtKeys.TryLoad(app.Configuration["AUTH_JWT_PRIVATE_KEY_PEM"], app.Configuration["AUTH_JWT_PREVIOUS_PUBLIC_KEY_PEM"], out var keyError) is null)
 {
     Console.Error.WriteLine("error: " + keyError);
     return 2;
@@ -104,10 +115,13 @@ app.UseExceptionHandler(errors => errors.Run(async http =>
 }));
 if (!string.IsNullOrWhiteSpace(app.Configuration["AUTH_TRUSTED_PROXIES"])) app.UseForwardedHeaders();
 app.UseRateLimiter();
+app.UseDenyUnmarkedEndpoints();
 
-app.MapGet("/healthz", () => Results.Ok());
+app.MapGet("/healthz", () => Results.Ok()).AllowPublic();
 app.MapRegister();
 app.MapLogin();
+app.MapGetPublicKeys();
+app.MapGetMe();
 
 app.Run();
 return 0;

@@ -19,7 +19,7 @@ public static class Login
 
     public static IEndpointRouteBuilder MapLogin(this IEndpointRouteBuilder routes)
     {
-        routes.MapPost("/login", HandleAsync).RequireRateLimiting("login");
+        routes.MapPost("/login", HandleAsync).RequireRateLimiting("login").AllowPublic();
         return routes;
     }
 
