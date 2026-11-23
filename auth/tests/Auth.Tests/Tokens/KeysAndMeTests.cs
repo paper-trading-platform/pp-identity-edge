@@ -281,6 +281,6 @@ public class KeysAndMeTests(PostgresFixture pg)
         var publicOnes = env.Endpoints().Where(e => e.Public).Select(e => e.Pattern).Order(StringComparer.Ordinal).ToArray();
         // the public list of docs/wp/E1.4.md (E1.5's refresh and logout join it: they use the cookie, not a token)
         Assert.Equal(["/.well-known/jwks.json", "/healthz", "/login", "/logout", "/refresh", "/register"], publicOnes);
-        Assert.Equal(["/me"], env.Endpoints().Where(e => e.Protected).Select(e => e.Pattern).ToArray());
+        Assert.Equal(["/me", "/stream-ticket"], env.Endpoints().Where(e => e.Protected).Select(e => e.Pattern).Order(StringComparer.Ordinal).ToArray());
     }
 }

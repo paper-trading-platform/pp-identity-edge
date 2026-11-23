@@ -3,6 +3,7 @@ using Auth.Api.Domain;
 using Auth.Api.Features.Accounts.GetMe;
 using Auth.Api.Features.Accounts.Register;
 using Auth.Api.Features.Keys.GetPublicKeys;
+using Auth.Api.Features.Stream.CreateTicket;
 using Auth.Api.Features.Tokens.Login;
 using Auth.Api.Features.Tokens.Logout;
 using Auth.Api.Features.Tokens.Refresh;
@@ -82,6 +83,7 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenIssuer>();
 builder.Services.AddSingleton<TokenValidator>();
+builder.Services.AddSingleton<TicketStore>();
 builder.Services.AddHostedService<RefreshTokenPruner>();
 builder.Services.AddSingleton(sp => new EmailRateLimiter(
     int.TryParse(sp.GetRequiredService<IConfiguration>()["AUTH_LOGIN_RATE_PER_EMAIL_PER_MINUTE"], out var n) && n > 0 ? n : 5,
@@ -122,6 +124,12 @@ if (JwtKeys.TryLoad(app.Configuration["AUTH_JWT_PRIVATE_KEY_PEM"], app.Configura
     return 2;
 }
 
+// Stream tickets live in Valkey. Without its address the endpoint answers 500 (fail closed); the name of the variable is all that is printed.
+if (!app.Services.GetRequiredService<TicketStore>().Configured)
+{
+    Console.Error.WriteLine("warning: AUTH_REDIS_ADDR is not set (host:port of Valkey): POST /stream-ticket will answer 500");
+}
+
 // An unexpected error is a plain problem: no exception text, no stack, nothing that could carry a secret.
 app.UseExceptionHandler(errors => errors.Run(async http =>
 {
@@ -139,6 +147,7 @@ app.MapRefresh();
 app.MapLogout();
 app.MapGetPublicKeys();
 app.MapGetMe();
+app.MapCreateTicket();
 
 app.Run();
 return 0;
