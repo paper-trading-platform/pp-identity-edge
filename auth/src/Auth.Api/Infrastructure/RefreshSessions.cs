@@ -15,11 +15,22 @@ public static class RefreshSessions
         return string.IsNullOrEmpty(value) || value.Length > MaxCookieLength ? null : value;
     }
 
-    /// <summary>Revokes every token of the family that is not revoked yet. Rows are locked in id order, so two callers cannot deadlock.</summary>
-    public static Task<int> RevokeFamilyAsync(AuthDbContext db, Guid familyId, DateTimeOffset now, CancellationToken ct) =>
-        db.Database.ExecuteSqlInterpolatedAsync(
-            $"""
-            UPDATE refresh_tokens SET revoked_at = GREATEST({now}, issued_at) -- never before the row was issued (a concurrent request can hold an earlier clock reading)
-            WHERE id IN (SELECT id FROM refresh_tokens WHERE family_id = {familyId} AND revoked_at IS NULL ORDER BY id FOR UPDATE)
-            """, ct);
+    /// <summary>
+    /// Revokes every token of the family that is not revoked yet, and repeats until a pass finds nothing left. A refresh running at the same
+    /// moment inserts its new token after this statement took its snapshot (PostgreSQL READ COMMITTED), so one pass can miss it; the next
+    /// pass starts with a new snapshot and sees it. Call it with NO transaction open that holds a row of the family (a caller that holds
+    /// one could deadlock with a second revoker). Rows are locked in id order so two revokers do not deadlock each other.
+    /// </summary>
+    public static async Task RevokeFamilyAsync(AuthDbContext db, Guid familyId, DateTimeOffset now, CancellationToken ct)
+    {
+        for (var pass = 0; pass < 5; pass++)
+        {
+            var revoked = await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                UPDATE refresh_tokens SET revoked_at = GREATEST({now}, issued_at) -- never before the row was issued (a concurrent request can hold an earlier clock reading)
+                WHERE id IN (SELECT id FROM refresh_tokens WHERE family_id = {familyId} AND revoked_at IS NULL ORDER BY id FOR UPDATE)
+                """, ct);
+            if (revoked == 0) return;
+        }
+    }
 }

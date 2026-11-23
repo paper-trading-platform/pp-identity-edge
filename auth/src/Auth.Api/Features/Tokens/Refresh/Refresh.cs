@@ -37,16 +37,16 @@ public static class Refresh
         {
             // Not consumed by this request: unknown, expired, revoked, or consumed before. Only the last one is a replay.
             var seen = await db.RefreshTokens.AsNoTracking().Where(t => t.TokenHash == hash).Select(t => new { t.FamilyId, t.ConsumedAt }).FirstOrDefaultAsync(ct);
-            if (seen is { ConsumedAt: not null }) await RefreshSessions.RevokeFamilyAsync(db, seen.FamilyId, now, ct);
             await tx.CommitAsync(ct);
+            if (seen is { ConsumedAt: not null }) await RefreshSessions.RevokeFamilyAsync(db, seen.FamilyId, now, ct); // after the commit: no row lock is held while revoking
             return Invalid(http);
         }
 
         var user = await db.Users.AsNoTracking().Where(u => u.Id == consumed.UserId).Select(u => new { u.Id, u.Status }).FirstOrDefaultAsync(ct);
         if (user is null || user.Status != "active")
         {
+            await tx.CommitAsync(ct); // the consumed row is committed first: holding it while locking the family could deadlock with a logout
             await RefreshSessions.RevokeFamilyAsync(db, consumed.FamilyId, now, ct); // a banned or deleted user's session ends here
-            await tx.CommitAsync(ct);
             return Invalid(http);
         }
 

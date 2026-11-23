@@ -220,6 +220,7 @@ public class RefreshTests(PostgresFixture pg)
         Assert.Equal(19, statuses.Count(x => x == 401));
         Assert.Equal(2, await FamilySizeAsync(env, s.UserId)); // one new row, not several
         Assert.Equal(1, await ScalarAsync<long>(env.ConnectionString, "SELECT count(*) FROM refresh_tokens WHERE user_id = @u AND consumed_at IS NOT NULL", ("u", s.UserId)));
+        Assert.Equal(0, await LiveTokensAsync(env, s.UserId)); // the losers looked like a replay: the family is dead, the winner's new token too
     }
 
     [Fact]
@@ -239,6 +240,8 @@ public class RefreshTests(PostgresFixture pg)
         var statuses = new List<int>();
         for (var i = 0; i < 5; i++) statuses.Add((int)(await PostAsync(env, "/refresh", null)).StatusCode);
         Assert.Equal([401, 401, 401, 429, 429], statuses);
+        using var limited = await PostAsync(env, "/refresh", null);
+        Assert.Contains("no-store", limited.Headers.CacheControl?.ToString());
     }
 
     [Fact]
@@ -328,5 +331,43 @@ public class RefreshTests(PostgresFixture pg)
         Assert.Equal(live - 2, await FamilySizeAsync(env, s.UserId));
         Assert.Equal(0, await ScalarAsync<long>(env.ConnectionString, "SELECT count(*) FROM refresh_tokens WHERE user_id = @u AND expires_at < now() - interval '1 day'", ("u", s.UserId)));
         Assert.Equal(200, (int)(await PostAsync(env, "/refresh", s.Cookie)).StatusCode); // the live session survived
+    }
+
+    // ---- found by the fresh-context review of E1.5 ----
+
+    [Fact]
+    public async Task A_logout_that_overlaps_a_refresh_in_flight_still_leaves_no_live_token()
+    {
+        await using var env = await AuthEnv.CreateAsync(pg);
+        var s = await NewSessionAsync(env, "overlap@example.test");
+        var hash = TokenIssuer.Hash(s.Cookie);
+
+        // a refresh that has consumed the old token and stored the new one, but not committed yet
+        await using var refreshScope = env.Services.CreateAsyncScope();
+        var refreshDb = refreshScope.ServiceProvider.GetRequiredService<AuthDbContext>();
+        await using var tx = await refreshDb.Database.BeginTransactionAsync();
+        var family = await refreshDb.RefreshTokens.AsNoTracking().Where(t => t.TokenHash == hash).Select(t => t.FamilyId).SingleAsync();
+        await refreshDb.Database.ExecuteSqlInterpolatedAsync($"UPDATE refresh_tokens SET consumed_at = GREATEST(now(), issued_at) WHERE token_hash = {hash}");
+        refreshDb.RefreshTokens.Add(new RefreshTokenRow
+        {
+            Id = Guid.NewGuid(),
+            UserId = s.UserId,
+            TokenHash = TokenIssuer.Hash("the-new-token"),
+            FamilyId = family,
+            IssuedAt = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddDays(7),
+        });
+        await refreshDb.SaveChangesAsync();
+
+        // the logout starts now and has to wait for the refresh
+        await using var logoutScope = env.Services.CreateAsyncScope();
+        var logout = Task.Run(() => RefreshSessions.RevokeFamilyAsync(logoutScope.ServiceProvider.GetRequiredService<AuthDbContext>(), family, DateTimeOffset.UtcNow, CancellationToken.None));
+        await Task.Delay(500);
+        Assert.False(logout.IsCompleted); // it is blocked on the row the refresh holds
+        await tx.CommitAsync();
+        await logout;
+
+        Assert.Equal(0, await LiveTokensAsync(env, s.UserId)); // the token the refresh stored while the logout ran is revoked too
+        Assert.Equal(0, await ScalarAsync<long>(env.ConnectionString, "SELECT count(*) FROM refresh_tokens WHERE user_id = @u AND revoked_at IS NULL AND consumed_at IS NULL", ("u", s.UserId)));
     }
 }

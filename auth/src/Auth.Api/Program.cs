@@ -36,6 +36,7 @@ builder.Services.AddRateLimiter(options =>
     options.OnRejected = async (context, ct) =>
     {
         var retry = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var after) ? after : TimeSpan.FromMinutes(1);
+        context.HttpContext.Response.Headers.CacheControl = "no-store";
         await Problems.TooManyRequestsAsync(context.HttpContext, retry);
     };
     // POST /login: a fixed window per client address (AUTH_LOGIN_RATE_PER_MINUTE, default 10). The per-email limit is EmailRateLimiter.
