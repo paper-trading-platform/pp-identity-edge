@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/config"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/sse"
@@ -39,7 +40,7 @@ func run(args []string, getenv func(string) string) int {
 	defer func() { _ = store.Close() }()
 
 	mux := http.NewServeMux()
-	stream := sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log})
+	stream := sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log, Limits: limits.NewRegistry(limits.MaxConnectionsPerUser)})
 	mux.Handle("/stream", stream)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
