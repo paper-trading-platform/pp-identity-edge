@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/feed"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/config"
@@ -35,14 +37,38 @@ func run(args []string, getenv func(string) string) int {
 		return 2
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	store := ticket.NewValkey(cfg.ValkeyAddr, cfg.ValkeyPassword)
 	defer func() { _ = store.Close() }()
 
+	// the hub routes ticks to connections; the feed reads the ticks topic into it
+	prices := hub.New()
+	ticks, err := feed.New(cfg.KafkaBrokers, feed.Topic, prices, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: the Kafka client could not be created (check KAFKA_BROKERS)")
+		return 2
+	}
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		_ = ticks.Run(ctx)
+	}()
+
 	mux := http.NewServeMux()
-	stream := sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log, Limits: limits.NewRegistry(limits.MaxConnectionsPerUser)})
+	stream := sse.New(sse.Options{
+		AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log,
+		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Hub: prices,
+	})
 	mux.Handle("/stream", stream)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if !ticks.Healthy() { // the broker has given no sign of life for two minutes: the prices are not flowing
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -52,25 +78,26 @@ func run(args []string, getenv func(string) string) int {
 		IdleTimeout:       60 * time.Second, // a keep-alive connection that does nothing does not stay for ever (there is no WriteTimeout: streams are long)
 	}
 	srv.RegisterOnShutdown(stream.Close) // a restart ends the streams with an event instead of cutting them off
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("stream gateway listening", "addr", cfg.Addr)
 
+	code := 0
 	select {
 	case err := <-errc:
 		log.Error("server stopped", "error", err)
-		return 1
+		code = 1
 	case <-ctx.Done():
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdown); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		log.Error("shutdown", "error", err)
-		return 1
+		code = 1
 	}
-	return 0
+	<-feedDone
+	return code
 }
 
 // healthcheck asks this process's own /healthz and answers with the exit code (the image's HEALTHCHECK). It prints nothing.

@@ -22,11 +22,20 @@ Other things to know:
 
 The ticket, the key and the query string are never logged: a log line names the outcome (`forbidden-origin`, `ticket-invalid`, `store-error`) and a request id.
 
+## Limits (E5.2)
+At most 20 distinct symbols per connection (duplicates count once): more is a 400 `too-many-symbols` **before** the ticket is taken, so the user keeps it. At most 3 open connections per user (the user of the ticket): the 4th is a 429 `too-many-connections` with `Retry-After: 5`; a refused request never holds a slot and a slot comes back when the stream ends for any reason. The count is per process: with several gateway instances each one counts for itself.
+
+## Prices (E5.3)
+`internal/feed` reads the `ticks` topic with **no consumer group** (every instance needs every tick) and starts at the end of the topic, so history is never replayed to browsers. Each record is decoded strictly as Tick v1 (`internal/feed/decode.go`: a float, a quoted number, an unknown field or a bad price is skipped and counted, never fatal); the price stays the 8-decimal string. `/healthz` is 503 when the broker has given no sign of life for two minutes.
+
+`internal/hub` routes by symbol. Each connection has its own bounded queue (256 ticks) and the SSE handler is the one writer that drains it into `event: price` messages (`{"symbol","price","tsUs","seq"}`). `Publish` never blocks and never writes to a socket: it does a non-blocking send per subscriber; a connection whose queue is full is dropped with `event: stream-error` `slow-consumer` and the others never notice. For one symbol a connection never receives a tick with a `seq` lower than or equal to one it already got. A connection without `symbols` gets heartbeats only. Cost of one `Publish` to 1,000 subscribers of one symbol: about 67 microseconds (`go test -bench . ./internal/hub/`). Conflation to 4 per second (E5.4) and the write deadline rules (E5.5) refine this.
+
 ## Settings (environment)
 | Name | Meaning |
 |---|---|
 | `STREAM_ALLOWED_ORIGIN` | the dashboard's origin, such as `http://localhost:8088` (required; no path, query or wildcard) |
 | `VALKEY_ADDR` | `host:port` of the store that holds the tickets (required) |
+| `KAFKA_BROKERS` | seed brokers of the `ticks` topic, comma-separated (required) |
 | `STREAM_ADDR` | where to listen, default `:8090` |
 
 A bad or missing value stops the start; the message names the variable and never its value.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/problem"
@@ -39,6 +41,10 @@ type Options struct {
 	Log           *slog.Logger
 	// Limits counts the connections of each user (E5.2). Nil means no limit on connections.
 	Limits *limits.Registry
+	// Hub routes prices to the connection (E5.3). Nil means the stream carries heartbeats only.
+	Hub *hub.Hub
+	// QueueSize is the number of prices a connection may have waiting before it is dropped as slow (hub.DefaultQueue when zero).
+	QueueSize int
 	// OnOpen is called when a stream opens, with the user id of its ticket and the symbols it asked for (the hook of the layers above).
 	OnOpen     func(userID string, symbols []string)
 	Heartbeat  time.Duration // zero means DefaultHeartbeat
@@ -52,6 +58,8 @@ type Handler struct {
 	clk           clock.Clock
 	log           *slog.Logger
 	limits        *limits.Registry
+	hub           *hub.Hub
+	queueSize     int
 	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
 	maxSession    time.Duration
@@ -61,7 +69,7 @@ type Handler struct {
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, hub: o.Hub, queueSize: o.QueueSize, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -218,6 +226,15 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	log.Info("stream opened")
 	defer log.Info("stream closed")
 
+	// prices: this connection's own queue in the hub; a nil channel blocks for ever in the select, which is what "no prices" needs
+	var prices <-chan hub.Tick
+	var slow <-chan struct{}
+	if h.hub != nil && len(c.symbols) > 0 {
+		sub := h.hub.Subscribe(c.symbols, h.queueSize)
+		defer sub.Close()
+		prices, slow = sub.Events(), sub.Slow()
+	}
+
 	for {
 		select {
 		case <-r.Context().Done():
@@ -226,6 +243,13 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 			if err := writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
 				return
 			}
+		case t := <-prices:
+			if err := writeEvent(w, rc, "price", priceJSON(t)); err != nil {
+				return
+			}
+		case <-slow:
+			_ = writeEvent(w, rc, "stream-error", `{"code":"slow-consumer","message":"The connection fell too far behind and was closed. Reconnect with a new ticket."}`)
+			return
 		case <-h.done:
 			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The server is restarting. Get a new ticket and reconnect."}`)
 			return
@@ -234,6 +258,17 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 			return
 		}
 	}
+}
+
+// priceJSON is the `price` event's data: the symbol, the price as the 8-decimal string it came as, and the ordering fields.
+func priceJSON(t hub.Tick) string {
+	b, _ := json.Marshal(struct {
+		Symbol string `json:"symbol"`
+		Price  string `json:"price"`
+		TsUs   int64  `json:"tsUs"`
+		Seq    int64  `json:"seq"`
+	}{t.Symbol, t.Price, t.TsUs, t.Seq})
+	return string(b)
 }
 
 // writeEvent writes one event and flushes it. An error means the client is gone.

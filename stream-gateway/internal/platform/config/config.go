@@ -15,6 +15,8 @@ type Config struct {
 	Addr string
 	// ValkeyAddr is host:port of the store that holds the tickets (VALKEY_ADDR).
 	ValkeyAddr string
+	// KafkaBrokers are the seed brokers of the `ticks` topic (KAFKA_BROKERS, comma-separated).
+	KafkaBrokers []string
 	// ValkeyPassword is the store's password when it has one (VALKEY_PASSWORD, optional, never logged).
 	ValkeyPassword string
 	// AllowedOrigin is the one origin that may open a stream (STREAM_ALLOWED_ORIGIN): the dashboard's.
@@ -32,7 +34,15 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.Addr == "" {
 		c.Addr = ":8090"
 	}
+	for _, b := range strings.Split(getenv("KAFKA_BROKERS"), ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			c.KafkaBrokers = append(c.KafkaBrokers, b)
+		}
+	}
 	var errs []error
+	if len(c.KafkaBrokers) == 0 {
+		errs = append(errs, errors.New("KAFKA_BROKERS is not set (host:port of the Kafka brokers, comma-separated)"))
+	}
 	if c.ValkeyAddr == "" {
 		errs = append(errs, errors.New("VALKEY_ADDR is not set (host:port of the store that holds the stream tickets)"))
 	}

@@ -7,9 +7,9 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 test:
 	go test -race -count=1 ./...
 
-# Against a real Valkey: VALKEY_ADDR, or a throwaway container started with the Docker CLI when it is not set (Docker must be running).
+# Against a real Valkey (VALKEY_ADDR) and a real Kafka (KAFKA_BROKERS), or throwaway containers started with the Docker CLI when they are not set (Docker must be running).
 test-integration:
-	go test -tags integration -count=1 -timeout 10m ./internal/ticket/
+	go test -tags integration -count=1 -timeout 15m ./internal/ticket/ ./internal/feed/
 
 build:
 	go build -o bin/stream-gateway ./cmd/stream-gateway
