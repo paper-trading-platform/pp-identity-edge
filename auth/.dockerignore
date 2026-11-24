@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+tests/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.pfx
+**/secrets.json
+**/appsettings.*.json
+**/*.md
+Dockerfile
+.dockerignore

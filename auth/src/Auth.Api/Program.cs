@@ -18,6 +18,12 @@ if (args.Length > 0 && args[0] == "migrate")
     return await MigrateCommand.RunAsync(Environment.GetEnvironmentVariable, Console.Out, Console.Error);
 }
 
+// `Auth.Api healthcheck` asks this container's own /healthz (the image's HEALTHCHECK); the exit code is the answer and nothing is printed.
+if (args.Length > 0 && args[0] == "healthcheck")
+{
+    return await HealthCheckCommand.RunAsync(Environment.GetEnvironmentVariable);
+}
+
 // `Auth.Api genkey` prints a new RSA signing key (PKCS#8 PEM) to put in AUTH_JWT_PRIVATE_KEY_PEM. It is the only thing this program ever prints that is a secret.
 if (args.Length > 0 && args[0] == "genkey")
 {
@@ -26,6 +32,13 @@ if (args.Length > 0 && args[0] == "genkey")
 }
 
 var builder = WebApplication.CreateBuilder(args);
+
+// AUTH_TRUSTED_PROXIES is read once and checked at start: a bad value stops the service (the message names the variable, never the value).
+if (!TrustedProxies.TryParse(builder.Configuration["AUTH_TRUSTED_PROXIES"], out var trustedProxies, out var trustedProxiesError))
+{
+    Console.Error.WriteLine("error: " + trustedProxiesError);
+    return 2;
+}
 
 // The connection string is read when the first request needs it, from AUTH_DB_CONNECTION (environment only, never logged).
 builder.Services.AddDbContext<AuthDbContext>((sp, options) =>
@@ -94,7 +107,7 @@ builder.Services.AddSingleton(sp => new HashGate(
     int.TryParse(sp.GetRequiredService<IConfiguration>()["AUTH_MAX_CONCURRENT_HASHES"], out var n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount, 1, 4),
     TimeSpan.FromSeconds(5)));
 
-// The client address is the connection's, unless AUTH_TRUSTED_PROXIES lists the proxies (comma-separated IPs, such as the gateway) whose
+// The client address is the connection's, unless AUTH_TRUSTED_PROXIES lists the proxies (comma-separated IPs or networks, such as the gateway's) whose
 // X-Forwarded-For is believed. With none listed the header is ignored, so nobody can pick their own rate-limit bucket.
 builder.Services.Configure<Microsoft.AspNetCore.Builder.ForwardedHeadersOptions>(options =>
 {
@@ -102,10 +115,8 @@ builder.Services.Configure<Microsoft.AspNetCore.Builder.ForwardedHeadersOptions>
     options.ForwardLimit = 1;
     options.KnownIPNetworks.Clear();
     options.KnownProxies.Clear();
-    foreach (var proxy in (builder.Configuration["AUTH_TRUSTED_PROXIES"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-    {
-        options.KnownProxies.Add(System.Net.IPAddress.Parse(proxy));
-    }
+    foreach (var address in trustedProxies!.Addresses) options.KnownProxies.Add(address);
+    foreach (var network in trustedProxies.Networks) options.KnownIPNetworks.Add(network);
 });
 
 var app = builder.Build();
@@ -136,7 +147,7 @@ app.UseExceptionHandler(errors => errors.Run(async http =>
     http.Response.StatusCode = StatusCodes.Status500InternalServerError;
     await Problems.Internal(http).ExecuteAsync(http);
 }));
-if (!string.IsNullOrWhiteSpace(app.Configuration["AUTH_TRUSTED_PROXIES"])) app.UseForwardedHeaders();
+if (trustedProxies!.Addresses.Count + trustedProxies.Networks.Count > 0) app.UseForwardedHeaders(); // decided from the parsed list: with none, the header is never believed
 app.UseRateLimiter();
 app.UseDenyUnmarkedEndpoints();
 
