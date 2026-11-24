@@ -66,7 +66,7 @@ public sealed class AuthEnv : IAsyncDisposable
 
     public IServiceProvider Services => _factory.Services;
 
-    public static async Task<AuthEnv> CreateAsync(PostgresFixture pg, IDictionary<string, string?>? settings = null)
+    public static async Task<AuthEnv> CreateAsync(PostgresFixture pg, IDictionary<string, string?>? settings = null, Action<IWebHostBuilder>? configure = null)
     {
         var cs = await pg.NewDatabaseAsync();
         var options = new DbContextOptionsBuilder<AuthDbContext>().UseNpgsql(cs).Options;
@@ -84,6 +84,7 @@ public sealed class AuthEnv : IAsyncDisposable
             b.UseSetting("AUTH_JWT_PRIVATE_KEY_PEM", TestKeys.PrivatePem);
             foreach (var (key, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(key, value);
             b.ConfigureLogging(l => l.AddProvider(logs));
+            configure?.Invoke(b);
         });
         return new AuthEnv(factory, cs, logs);
     }

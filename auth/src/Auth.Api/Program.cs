@@ -147,7 +147,7 @@ app.UseExceptionHandler(errors => errors.Run(async http =>
     http.Response.StatusCode = StatusCodes.Status500InternalServerError;
     await Problems.Internal(http).ExecuteAsync(http);
 }));
-if (!string.IsNullOrWhiteSpace(app.Configuration["AUTH_TRUSTED_PROXIES"])) app.UseForwardedHeaders();
+if (trustedProxies!.Addresses.Count + trustedProxies.Networks.Count > 0) app.UseForwardedHeaders(); // decided from the parsed list: with none, the header is never believed
 app.UseRateLimiter();
 app.UseDenyUnmarkedEndpoints();
 

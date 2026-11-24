@@ -9,16 +9,27 @@ public static class HealthCheckCommand
 {
     public static async Task<int> RunAsync(Func<string, string?> getenv)
     {
-        var urls = getenv("ASPNETCORE_URLS") ?? "";
-        var port = urls.Split(';', StringSplitOptions.RemoveEmptyEntries).Select(u => u.Split(':').LastOrDefault()?.TrimEnd('/')).FirstOrDefault(p => int.TryParse(p, out _)) ?? "8080";
+        var port = PortOf(getenv("ASPNETCORE_URLS"));
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(4) }; // the probe is to this host, never through a proxy
             return (await http.GetAsync($"http://127.0.0.1:{port}/healthz")).IsSuccessStatusCode ? 0 : 1;
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+        catch (Exception)
         {
-            return 1;
+            return 1; // whatever went wrong, the answer is "not healthy" and nothing is printed
         }
+    }
+
+    /// <summary>The port of the first http:// URL in ASPNETCORE_URLS (1 to 65535), 8080 when there is none.</summary>
+    public static string PortOf(string? urls)
+    {
+        foreach (var url in (urls ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) continue;
+            var last = url.Split(':').LastOrDefault()?.TrimEnd('/');
+            if (int.TryParse(last, out var port) && port is >= 1 and <= 65535) return last!;
+        }
+        return "8080";
     }
 }
