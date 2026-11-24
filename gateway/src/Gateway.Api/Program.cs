@@ -5,6 +5,12 @@ using Gateway.Api.Features.Security;
 using Yarp.ReverseProxy.Forwarder;
 using Yarp.ReverseProxy.Transforms;
 
+// `Gateway.Api healthcheck` asks this container's own /healthz (the image's HEALTHCHECK); the exit code is the answer and nothing is printed.
+if (args.Length > 0 && args[0] == "healthcheck")
+{
+    return await HealthCheckCommand.RunAsync(Environment.GetEnvironmentVariable);
+}
+
 var builder = WebApplication.CreateBuilder(args);
 
 // The routes and the backends' addresses are configuration (appsettings.json, "ReverseProxy"); any of them can be set by an environment
@@ -55,6 +61,7 @@ app.MapReverseProxy(proxy =>
 });
 
 app.Run();
+return 0;
 
 public partial class Program
 {
