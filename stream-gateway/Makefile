@@ -1,8 +1,24 @@
-# Stub targets from the initial setup (E0.1). The folder's first WP replaces them with real ones.
-.PHONY: test lint
+.PHONY: test test-integration lint build image
+
+# Pinned so a lint run gives the same answer everywhere. golangci-lint is a GPL-3.0 dev tool, run as a separate program and never
+# linked into our code (docs/agent/conventions/go.md).
+GOLANGCI_LINT_VERSION ?= v2.15.0
 
 test:
-	@echo "identity-edge/stream-gateway: no tests yet"
+	go test -race -count=1 ./...
+
+# Against a real Valkey: VALKEY_ADDR, or a throwaway container started with the Docker CLI when it is not set (Docker must be running).
+test-integration:
+	go test -tags integration -count=1 -timeout 10m ./internal/ticket/
+
+build:
+	go build -o bin/stream-gateway ./cmd/stream-gateway
+
+image:
+	docker build -t pp/stream-gateway:dev .
 
 lint:
-	@echo "identity-edge/stream-gateway: no linters yet"
+	@test -z "$$(gofmt -l .)" || { echo "gofmt needed on:"; gofmt -l .; exit 1; }
+	go vet ./...
+	go vet -tags integration ./...
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run

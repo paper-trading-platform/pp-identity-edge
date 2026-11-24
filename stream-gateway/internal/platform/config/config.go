@@ -1,0 +1,64 @@
+// Package config reads the service's settings from the environment and checks them at start. A message names the variable and never
+// quotes its value.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// Config is everything the service needs from the environment.
+type Config struct {
+	// Addr is where the HTTP server listens (STREAM_ADDR).
+	Addr string
+	// ValkeyAddr is host:port of the store that holds the tickets (VALKEY_ADDR).
+	ValkeyAddr string
+	// ValkeyPassword is the store's password when it has one (VALKEY_PASSWORD, optional, never logged).
+	ValkeyPassword string
+	// AllowedOrigin is the one origin that may open a stream (STREAM_ALLOWED_ORIGIN): the dashboard's.
+	AllowedOrigin string
+}
+
+// Load reads and checks the environment.
+func Load(getenv func(string) string) (Config, error) {
+	c := Config{
+		Addr:           strings.TrimSpace(getenv("STREAM_ADDR")),
+		ValkeyAddr:     strings.TrimSpace(getenv("VALKEY_ADDR")),
+		ValkeyPassword: getenv("VALKEY_PASSWORD"),
+		AllowedOrigin:  strings.TrimSpace(getenv("STREAM_ALLOWED_ORIGIN")),
+	}
+	if c.Addr == "" {
+		c.Addr = ":8090"
+	}
+	var errs []error
+	if c.ValkeyAddr == "" {
+		errs = append(errs, errors.New("VALKEY_ADDR is not set (host:port of the store that holds the stream tickets)"))
+	}
+	if c.AllowedOrigin == "" {
+		errs = append(errs, errors.New("STREAM_ALLOWED_ORIGIN is not set (the dashboard's origin, such as http://localhost:8088)"))
+	} else if !ValidOrigin(c.AllowedOrigin) {
+		errs = append(errs, errors.New("STREAM_ALLOWED_ORIGIN must be one http or https origin such as http://localhost:8088 (no path, query or wildcard)"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return Config{}, fmt.Errorf("configuration: %w", err)
+	}
+	return c, nil
+}
+
+// ValidOrigin accepts exactly `scheme://host[:port]` for http and https: no path, query, fragment, user info, wildcard or list.
+func ValidOrigin(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	if strings.ContainsAny(s, "*, ") {
+		return false
+	}
+	// what a browser sends: a lower-case host and no port that is the default of the scheme (anything else would never match)
+	if u.Host != strings.ToLower(u.Host) || (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
+		return false
+	}
+	return s == u.Scheme+"://"+u.Host
+}
