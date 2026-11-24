@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/feed"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/config"
@@ -35,14 +38,43 @@ func run(args []string, getenv func(string) string) int {
 		return 2
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	store := ticket.NewValkey(cfg.ValkeyAddr, cfg.ValkeyPassword)
 	defer func() { _ = store.Close() }()
 
+	// the hub routes ticks to connections; the feed reads the ticks topic into it
+	prices := hub.New()
+	ticks, err := feed.New(cfg.KafkaBrokers, feed.Topic, prices, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: the Kafka client could not be created (check KAFKA_BROKERS)")
+		return 2
+	}
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		_ = ticks.Run(ctx)
+	}()
+
 	mux := http.NewServeMux()
-	stream := sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log, Limits: limits.NewRegistry(limits.MaxConnectionsPerUser)})
+	stream := sse.New(sse.Options{
+		AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log,
+		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices),
+	})
 	mux.Handle("/stream", stream)
+	// /healthz: the process is up (what the container's health check and a liveness probe ask: an outage of Kafka is not cured by a restart)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	// /readyz: the prices are flowing. 503 when the broker has given no sign of life for two minutes; the body says what the feed has seen.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		state := ticks.State()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if !state.Healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(state)
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -52,25 +84,35 @@ func run(args []string, getenv func(string) string) int {
 		IdleTimeout:       60 * time.Second, // a keep-alive connection that does nothing does not stay for ever (there is no WriteTimeout: streams are long)
 	}
 	srv.RegisterOnShutdown(stream.Close) // a restart ends the streams with an event instead of cutting them off
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("stream gateway listening", "addr", cfg.Addr)
 
+	code := 0
 	select {
 	case err := <-errc:
 		log.Error("server stopped", "error", err)
-		return 1
+		code = 1
 	case <-ctx.Done():
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdown); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		log.Error("shutdown", "error", err)
-		return 1
+	if err := srv.Shutdown(shutdown); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Warn("some streams were cut off after the shutdown timeout")
+		} else {
+			log.Error("shutdown", "error", err)
+		}
+		code = 1
 	}
-	return 0
+	select { // the feed stops with the context; do not wait for ever for it
+	case <-feedDone:
+	case <-time.After(5 * time.Second):
+		log.Error("the feed did not stop in time")
+		code = 1
+	}
+	return code
 }
 
 // healthcheck asks this process's own /healthz and answers with the exit code (the image's HEALTHCHECK). It prints nothing.

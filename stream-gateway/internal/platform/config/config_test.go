@@ -8,9 +8,12 @@ import (
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 func TestLoadReadsTheSettingsAndDefaultsTheAddress(t *testing.T) {
-	c, err := Load(env(map[string]string{"VALKEY_ADDR": "valkey:6379", "STREAM_ALLOWED_ORIGIN": "http://localhost:8088"}))
+	c, err := Load(env(map[string]string{"VALKEY_ADDR": "valkey:6379", "STREAM_ALLOWED_ORIGIN": "http://localhost:8088", "KAFKA_BROKERS": "kafka:9092, other:9092,"}))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(c.KafkaBrokers) != 2 || c.KafkaBrokers[1] != "other:9092" {
+		t.Fatalf("brokers %v", c.KafkaBrokers)
 	}
 	if c.Addr != ":8090" || c.ValkeyAddr != "valkey:6379" || c.AllowedOrigin != "http://localhost:8088" {
 		t.Fatalf("%+v", c)
@@ -23,7 +26,8 @@ func TestLoadRefusesWhatIsMissingOrBadAndNamesOnlyTheVariable(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"no valkey", map[string]string{"STREAM_ALLOWED_ORIGIN": "http://localhost:8088"}, "VALKEY_ADDR"},
+		{"no valkey", map[string]string{"STREAM_ALLOWED_ORIGIN": "http://localhost:8088", "KAFKA_BROKERS": "k:9092"}, "VALKEY_ADDR"},
+		{"no brokers", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://localhost:8088"}, "KAFKA_BROKERS"},
 		{"no origin", map[string]string{"VALKEY_ADDR": "v:6379"}, "STREAM_ALLOWED_ORIGIN"},
 		{"a wildcard", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "*"}, "STREAM_ALLOWED_ORIGIN"},
 		{"a path", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://localhost:8088/app"}, "STREAM_ALLOWED_ORIGIN"},
