@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/problem"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/ticket"
@@ -36,6 +37,8 @@ type Options struct {
 	Tickets       ticket.Store
 	Clock         clock.Clock
 	Log           *slog.Logger
+	// Limits counts the connections of each user (E5.2). Nil means no limit on connections.
+	Limits *limits.Registry
 	// OnOpen is called when a stream opens, with the user id of its ticket and the symbols it asked for (the hook of the layers above).
 	OnOpen     func(userID string, symbols []string)
 	Heartbeat  time.Duration // zero means DefaultHeartbeat
@@ -48,6 +51,7 @@ type Handler struct {
 	tickets       ticket.Store
 	clk           clock.Clock
 	log           *slog.Logger
+	limits        *limits.Registry
 	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
 	maxSession    time.Duration
@@ -57,7 +61,7 @@ type Handler struct {
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -134,6 +138,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(p.Symbols) > limits.MaxSymbols {
+		// before the ticket is taken: the user keeps their ticket and can try again with fewer symbols
+		log.Info("refused", "outcome", "too-many-symbols")
+		problem.Write(w, problem.TooManySymbols)
+		return
+	}
+
 	if !canFlush(w) {
 		log.Error("refused", "outcome", "no-flush") // before the ticket is taken
 		problem.Write(w, problem.Internal)
@@ -152,6 +163,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Error("refused", "outcome", "store-error") // fail closed: no ticket, no stream
 		problem.Write(w, problem.Internal)
 		return
+	}
+
+	if h.limits != nil {
+		release, ok := h.limits.Acquire(userID)
+		if !ok {
+			log.Info("refused", "outcome", "too-many-connections")
+			w.Header().Set("Retry-After", "5")
+			problem.Write(w, problem.TooManyConnections)
+			return
+		}
+		defer release() // however the stream ends: the client left, the session expired, the server stops, a panic
 	}
 
 	h.stream(w, r, log, conn{userID: userID, symbols: p.Symbols})
