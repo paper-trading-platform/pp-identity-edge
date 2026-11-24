@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+tests/
+.env
+.env.*
+*.pem
+*.key
+*.md
+Dockerfile
+.dockerignore
