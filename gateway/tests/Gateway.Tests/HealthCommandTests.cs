@@ -77,6 +77,7 @@ public class HealthCommandTests
         await using var _ = app;
         var original = Console.Out;
         var captured = new StringWriter();
+        var originalError = Console.Error;
         Console.SetOut(captured);
         Console.SetError(captured);
         try
@@ -86,6 +87,7 @@ public class HealthCommandTests
         finally
         {
             Console.SetOut(original);
+            Console.SetError(originalError);
         }
         Assert.Equal("", captured.ToString());
     }
@@ -95,6 +97,10 @@ public class HealthCommandTests
     [InlineData("http://*:9091", "9091")]
     [InlineData("http://0.0.0.0:9092/", "9092")]
     [InlineData("http://+:9093;http://+:9094", "9093")]
+    [InlineData("https://+:8443;http://+:9095", "9095")]
+    [InlineData("http://+:-1", "8080")]
+    [InlineData("http://+:99999", "8080")]
+    [InlineData("http://+:0", "8080")]
     [InlineData("", "8080")]
     [InlineData(null, "8080")]
     public void The_port_comes_from_ASPNETCORE_URLS_with_8080_as_the_default(string? urls, string expected)
