@@ -393,6 +393,15 @@ func TestTheTicketNeverReachesALog(t *testing.T) {
 		{"?ticket=" + goodTick + "x", nil},
 		{"?ticket=tk_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&access_token=" + goodTick, nil},
 	}
+	failing := newStore()
+	failing.err = ticket.ErrStore
+	eFail := setup(t, failing)
+	respFail, cancelFail := eFail.get(t, "?ticket="+goodTick, nil)
+	_ = respFail.Body.Close()
+	cancelFail()
+	if strings.Contains(eFail.logs.String(), goodTick) || !strings.Contains(eFail.logs.String(), "store-error") {
+		t.Fatalf("a store failure is logged wrongly:\n%s", eFail.logs.String())
+	}
 	for _, q := range queries {
 		resp, cancel := e.get(t, q.q, q.h)
 		_ = resp.Body.Close()
@@ -413,6 +422,147 @@ func TestTheTicketNeverReachesALog(t *testing.T) {
 	}
 	if !strings.Contains(logs, "forbidden-origin") || !strings.Contains(logs, "ticket-invalid") {
 		t.Fatalf("the outcomes are not logged:\n%s", logs)
+	}
+}
+
+// the identity of a connection is the ticket's value and nothing the client sends
+func TestTheConnectionsUserIsTheTicketsValueAndNothingTheClientSends(t *testing.T) {
+	store := newStore(goodTick, userA)
+	var gotUser string
+	var gotSymbols []string
+	var opened atomic.Int32
+	h := sse.New(sse.Options{AllowedOrigin: dashboard, Tickets: store, Clock: clock.NewFake(time.Now()), OnOpen: func(u string, s []string) {
+		gotUser, gotSymbols = u, s
+		opened.Add(1)
+	}})
+	mux := http.NewServeMux()
+	mux.Handle("/stream", h)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/stream?ticket="+goodTick+"&symbols=ETHUSDT,BTCUSDT&user=evil&sub=evil&userId=evil", nil)
+	req.Header.Set("Origin", dashboard)
+	for k, v := range map[string]string{"X-User-Id": "evil", "X-Forwarded-User": "evil", "X-Auth-Subject": "evil", "Authorization": "Bearer evil"} {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 || opened.Load() != 1 {
+		t.Fatalf("status %d, opened %d", resp.StatusCode, opened.Load())
+	}
+	if gotUser != userA {
+		t.Fatalf("the connection belongs to %q, want the ticket's user %q", gotUser, userA)
+	}
+	if strings.Join(gotSymbols, ",") != "ETHUSDT,BTCUSDT" {
+		t.Fatalf("symbols %v", gotSymbols)
+	}
+}
+
+// a writer that cannot flush must be refused before the ticket is taken
+type noFlush struct{ http.ResponseWriter }
+
+func TestAWriterThatCannotFlushIsRefusedBeforeTheTicketIsTaken(t *testing.T) {
+	store := newStore(goodTick, userA)
+	h := sse.New(sse.Options{AllowedOrigin: dashboard, Tickets: store, Clock: clock.NewFake(time.Now())})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream?ticket="+goodTick, nil)
+	req.Header.Set("Origin", dashboard)
+	h.ServeHTTP(noFlush{rec}, req)
+	if rec.Code != 500 || store.calls.Load() != 0 {
+		t.Fatalf("status %d, store calls %d", rec.Code, store.calls.Load())
+	}
+}
+
+// every write has a deadline, so a client that stops reading cannot hold the goroutine for ever
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func TestEveryWriteGetsAFreshDeadline(t *testing.T) {
+	store := newStore(goodTick, userA)
+	clk := clock.NewFake(time.Date(2026, 1, 2, 14, 30, 0, 0, time.UTC))
+	h := sse.New(sse.Options{AllowedOrigin: dashboard, Tickets: store, Clock: clk})
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/stream?ticket="+goodTick, nil).WithContext(ctx)
+	req.Header.Set("Origin", dashboard)
+	done := make(chan struct{})
+	go func() { h.ServeHTTP(w, req); close(done) }()
+	clk.BlockUntil(2)
+	count := func() int { w.mu.Lock(); defer w.mu.Unlock(); return len(w.deadlines) }
+	waitFor2(t, func() bool { return count() >= 1 }, "a deadline for the first write")
+	clk.Advance(20 * time.Second)
+	waitFor2(t, func() bool { return count() >= 2 }, "a deadline for the first heartbeat")
+	clk.Advance(20 * time.Second)
+	waitFor2(t, func() bool { return count() >= 3 }, "a deadline for the second heartbeat")
+	cancel()
+	<-done
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i, d := range w.deadlines {
+		if d.Before(time.Now()) || d.After(time.Now().Add(10*time.Second)) {
+			t.Fatalf("deadline %d is %v: not a few seconds ahead", i, d)
+		}
+	}
+}
+
+func waitFor2(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestClosingTheHandlerEndsEveryStreamWithAnEvent(t *testing.T) {
+	store := newStore(goodTick, userA)
+	clk := clock.NewFake(time.Now())
+	h := sse.New(sse.Options{AllowedOrigin: dashboard, Tickets: store, Clock: clk})
+	mux := http.NewServeMux()
+	mux.Handle("/stream", h)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/stream?ticket="+goodTick, nil)
+	req.Header.Set("Origin", dashboard)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	clk.BlockUntil(2)
+	h.Close()
+	h.Close() // twice is fine
+	r := bufio.NewReader(resp.Body)
+	name, data, err := event(t, r)
+	if err != nil || name != "stream-error" || !strings.Contains(data, "restarting") {
+		t.Fatalf("%q %q %v", name, data, err)
+	}
+}
+
+func TestAnEmptySymbolsValueMeansNoSymbols(t *testing.T) {
+	e := setup(t, newStore(goodTick, userA))
+	resp, cancel := e.get(t, "?ticket="+goodTick+"&symbols=", nil)
+	defer cancel()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
 	}
 }
 

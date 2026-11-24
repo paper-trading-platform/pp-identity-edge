@@ -34,6 +34,7 @@ func Write(w http.ResponseWriter, t Type) {
 	h := w.Header()
 	h.Set("Content-Type", "application/problem+json")
 	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Length", "")
 	h.Del("Content-Length")
 	payload, _ := json.Marshal(body{Type: t.URN, Title: t.Title, Status: t.Status})

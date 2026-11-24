@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,11 +35,12 @@ func run(args []string, getenv func(string) string) int {
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	store := ticket.NewValkey(cfg.ValkeyAddr)
+	store := ticket.NewValkey(cfg.ValkeyAddr, cfg.ValkeyPassword)
 	defer func() { _ = store.Close() }()
 
 	mux := http.NewServeMux()
-	mux.Handle("/stream", sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log}))
+	stream := sse.New(sse.Options{AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log})
+	mux.Handle("/stream", stream)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	srv := &http.Server{
@@ -46,7 +48,9 @@ func run(args []string, getenv func(string) string) int {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		IdleTimeout:       60 * time.Second, // a keep-alive connection that does nothing does not stay for ever (there is no WriteTimeout: streams are long)
 	}
+	srv.RegisterOnShutdown(stream.Close) // a restart ends the streams with an event instead of cutting them off
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errc := make(chan error, 1)
@@ -70,7 +74,7 @@ func run(args []string, getenv func(string) string) int {
 
 // healthcheck asks this process's own /healthz and answers with the exit code (the image's HEALTHCHECK). It prints nothing.
 func healthcheck(getenv func(string) string) int {
-	addr := getenv("STREAM_ADDR")
+	addr := strings.TrimSpace(getenv("STREAM_ADDR"))
 	if addr == "" {
 		addr = ":8090"
 	}

@@ -92,7 +92,7 @@ func examples(t *testing.T, kind string) []example {
 func clientAndStore(t *testing.T) (*redis.Client, *Valkey) {
 	t.Helper()
 	cl := redis.NewClient(&redis.Options{Addr: addr})
-	v := NewValkey(addr)
+	v := NewValkey(addr, "")
 	t.Cleanup(func() { _ = cl.Close(); _ = v.Close() })
 	return cl, v
 }
@@ -201,7 +201,7 @@ func TestTwoHundredParallelTakesGiveOneWinner(t *testing.T) {
 }
 
 func TestAStoreThatCannotBeReachedIsAnErrorAndNotAMiss(t *testing.T) {
-	v := NewValkey("127.0.0.1:1")
+	v := NewValkey("127.0.0.1:1", "")
 	defer func() { _ = v.Close() }()
 	if _, err := v.Take(context.Background(), "tk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); err != ErrStore {
 		t.Fatalf("Take = %v, want ErrStore", err)

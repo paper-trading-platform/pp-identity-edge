@@ -42,7 +42,7 @@ func TestValidUserIsALowerCaseHyphenatedGUID(t *testing.T) {
 }
 
 func TestTakeNeverBuildsAKeyFromSomethingThatIsNotATicket(t *testing.T) {
-	v := NewValkey("127.0.0.1:1") // nothing listens: a call that reached the network would be ErrStore
+	v := NewValkey("127.0.0.1:1", "") // nothing listens: a call that reached the network would be ErrStore
 	defer func() { _ = v.Close() }()
 	for _, s := range []string{"", "*", "stream-ticket:x", "tk_short", "tk_8f2b6c1e9d4a47f0b3c5e7a9d1f3b5c7\n"} {
 		if _, err := v.Take(t.Context(), s); err != ErrNotFound {

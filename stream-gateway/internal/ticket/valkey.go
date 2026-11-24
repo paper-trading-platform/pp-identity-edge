@@ -14,9 +14,10 @@ type Valkey struct {
 }
 
 // NewValkey connects lazily to addr (host:port) with short timeouts: a slow store must not hold a connection request for long.
-func NewValkey(addr string) *Valkey {
+func NewValkey(addr, password string) *Valkey {
 	return &Valkey{rdb: redis.NewClient(&redis.Options{
 		Addr:         addr,
+		Password:     password,
 		DB:           0,
 		DialTimeout:  2 * time.Second,
 		ReadTimeout:  2 * time.Second,

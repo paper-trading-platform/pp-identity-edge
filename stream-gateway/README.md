@@ -14,6 +14,12 @@ The checks run in this order, and each refuses with the contract's problem body 
 3. **The ticket.** `GETDEL stream-ticket:<ticket>` in Valkey ([key contract](../../contracts/redis/README.md)): once, atomically. Missing (unknown, expired, used) is 401 `ticket-invalid`; a value that is not a lowercase GUID is refused the same way; a store that cannot answer is a 500 and **no stream** (fail closed). The value is the user id of the connection; nothing a client sends can replace it.
 4. **The stream.** `200 text/event-stream`, a `: connected` comment first, `event: heartbeat` every 20 s, and after one hour `event: stream-error` with `session-expired` and the connection closes.
 
+Other things to know:
+- **A browser sends `Origin` on a cross-origin `EventSource` only.** If the dashboard were served from the gateway's own origin the browser would send none, and every connection would be a 403: serve the dashboard from another origin, or let the proxy in front set `Origin`.
+- Every write has a 5 s deadline, and an idle keep-alive connection is closed after 60 s. When the server shuts down, open streams get a `stream-error` event and end.
+- `symbols=` with an empty value means "no symbols".
+- If Valkey needs a password set `VALKEY_PASSWORD` (optional, never logged).
+
 The ticket, the key and the query string are never logged: a log line names the outcome (`forbidden-origin`, `ticket-invalid`, `store-error`) and a request id.
 
 ## Settings (environment)

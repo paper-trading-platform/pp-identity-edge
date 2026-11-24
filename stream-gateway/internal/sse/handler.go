@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
@@ -24,6 +25,8 @@ const (
 	DefaultMaxSession = time.Hour
 	// takeTimeout bounds the one call to the ticket store.
 	takeTimeout = 3 * time.Second
+	// writeTimeout bounds every write to a client: a client that stops reading cannot hold its goroutine and socket for ever.
+	writeTimeout = 5 * time.Second
 )
 
 // Options are the handler's dependencies and settings.
@@ -33,8 +36,10 @@ type Options struct {
 	Tickets       ticket.Store
 	Clock         clock.Clock
 	Log           *slog.Logger
-	Heartbeat     time.Duration // zero means DefaultHeartbeat
-	MaxSession    time.Duration // zero means DefaultMaxSession
+	// OnOpen is called when a stream opens, with the user id of its ticket and the symbols it asked for (the hook of the layers above).
+	OnOpen     func(userID string, symbols []string)
+	Heartbeat  time.Duration // zero means DefaultHeartbeat
+	MaxSession time.Duration // zero means DefaultMaxSession
 }
 
 // Handler serves GET /stream.
@@ -43,13 +48,16 @@ type Handler struct {
 	tickets       ticket.Store
 	clk           clock.Clock
 	log           *slog.Logger
+	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
 	maxSession    time.Duration
+	done          chan struct{}
+	closeOnce     sync.Once
 }
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, heartbeat: o.Heartbeat, maxSession: o.MaxSession}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -69,6 +77,23 @@ func New(o Options) *Handler {
 type conn struct {
 	userID  string
 	symbols []string
+}
+
+// Close ends every open stream with a stream-error event (the server is stopping) and makes new streams end at once. Safe to call twice.
+func (h *Handler) Close() { h.closeOnce.Do(func() { close(h.done) }) }
+
+// canFlush says whether the writer (or one it wraps) can flush: a stream cannot work without it, and the ticket must not be burned for one.
+func canFlush(w http.ResponseWriter) bool {
+	for {
+		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
 }
 
 // ServeHTTP runs the handshake in this order, and each step refuses before the next one happens:
@@ -106,6 +131,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		log.Info("refused", "outcome", "validation")
 		problem.Write(w, problem.Validation)
+		return
+	}
+
+	if !canFlush(w) {
+		log.Error("refused", "outcome", "no-flush") // before the ticket is taken
+		problem.Write(w, problem.Internal)
 		return
 	}
 
@@ -152,10 +183,15 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	hd.Set("Content-Type", "text/event-stream")
 	hd.Set("Cache-Control", "no-store")
 	hd.Set("X-Accel-Buffering", "no")
+	hd.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	// a comment first, so that a proxy or the browser sees the stream open at once
+	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil || rc.Flush() != nil {
 		return
+	}
+	if h.onOpen != nil {
+		h.onOpen(c.userID, c.symbols)
 	}
 	log.Info("stream opened")
 	defer log.Info("stream closed")
@@ -168,6 +204,9 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 			if err := writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
 				return
 			}
+		case <-h.done:
+			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The server is restarting. Get a new ticket and reconnect."}`)
+			return
 		case <-end:
 			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The session ended after one hour. Get a new ticket and reconnect."}`)
 			return
@@ -177,6 +216,7 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 
 // writeEvent writes one event and flushes it. An error means the client is gone.
 func writeEvent(w http.ResponseWriter, rc *http.ResponseController, name, data string) error {
+	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout)) // a writer without deadlines (a test recorder) answers ErrNotSupported: ignored
 	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
 		return err
 	}

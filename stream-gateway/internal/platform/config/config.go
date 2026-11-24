@@ -15,6 +15,8 @@ type Config struct {
 	Addr string
 	// ValkeyAddr is host:port of the store that holds the tickets (VALKEY_ADDR).
 	ValkeyAddr string
+	// ValkeyPassword is the store's password when it has one (VALKEY_PASSWORD, optional, never logged).
+	ValkeyPassword string
 	// AllowedOrigin is the one origin that may open a stream (STREAM_ALLOWED_ORIGIN): the dashboard's.
 	AllowedOrigin string
 }
@@ -22,9 +24,10 @@ type Config struct {
 // Load reads and checks the environment.
 func Load(getenv func(string) string) (Config, error) {
 	c := Config{
-		Addr:          strings.TrimSpace(getenv("STREAM_ADDR")),
-		ValkeyAddr:    strings.TrimSpace(getenv("VALKEY_ADDR")),
-		AllowedOrigin: strings.TrimSpace(getenv("STREAM_ALLOWED_ORIGIN")),
+		Addr:           strings.TrimSpace(getenv("STREAM_ADDR")),
+		ValkeyAddr:     strings.TrimSpace(getenv("VALKEY_ADDR")),
+		ValkeyPassword: getenv("VALKEY_PASSWORD"),
+		AllowedOrigin:  strings.TrimSpace(getenv("STREAM_ALLOWED_ORIGIN")),
 	}
 	if c.Addr == "" {
 		c.Addr = ":8090"
@@ -51,6 +54,10 @@ func ValidOrigin(s string) bool {
 		return false
 	}
 	if strings.ContainsAny(s, "*, ") {
+		return false
+	}
+	// what a browser sends: a lower-case host and no port that is the default of the scheme (anything else would never match)
+	if u.Host != strings.ToLower(u.Host) || (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
 		return false
 	}
 	return s == u.Scheme+"://"+u.Host

@@ -31,6 +31,9 @@ func TestLoadRefusesWhatIsMissingOrBadAndNamesOnlyTheVariable(t *testing.T) {
 		{"a list", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://a.test,http://b.test"}, "STREAM_ALLOWED_ORIGIN"},
 		{"another scheme", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "ftp://localhost"}, "STREAM_ALLOWED_ORIGIN"},
 		{"user info", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://user:secretpass@localhost"}, "STREAM_ALLOWED_ORIGIN"},
+		{"an upper case host", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://LOCALHOST:8088"}, "STREAM_ALLOWED_ORIGIN"},
+		{"the default http port", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://localhost:80"}, "STREAM_ALLOWED_ORIGIN"},
+		{"the default https port", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "https://example.test:443"}, "STREAM_ALLOWED_ORIGIN"},
 		{"a wildcard host", map[string]string{"VALKEY_ADDR": "v:6379", "STREAM_ALLOWED_ORIGIN": "http://*.example.test"}, "STREAM_ALLOWED_ORIGIN"},
 	}
 	for _, c := range cases {
