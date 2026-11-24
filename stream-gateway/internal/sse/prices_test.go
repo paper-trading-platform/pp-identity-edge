@@ -22,7 +22,7 @@ func setupWithHub(t *testing.T, store *fakeStore, queue int) (*env, *hub.Hub) {
 	clk := clock.NewFake(time.Date(2026, 1, 2, 14, 30, 0, 0, time.UTC))
 	h := sse.New(sse.Options{
 		AllowedOrigin: dashboard, Tickets: store, Clock: clk, Log: slog.New(slog.DiscardHandler),
-		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Hub: prices, QueueSize: queue,
+		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices), QueueSize: queue,
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/stream", h)

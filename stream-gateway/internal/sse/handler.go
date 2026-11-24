@@ -32,6 +32,27 @@ const (
 	writeTimeout = 5 * time.Second
 )
 
+// Prices is where a connection gets its price events from (the hub, in the service; a fake in tests).
+type Prices interface {
+	Subscribe(symbols []string, queue int) Subscription
+}
+
+// Subscription is one connection's view of Prices: its own queue, a signal that it was dropped as slow, and the way out.
+type Subscription interface {
+	Events() <-chan hub.Tick
+	Slow() <-chan struct{}
+	Close()
+}
+
+type hubPrices struct{ h *hub.Hub }
+
+func (p hubPrices) Subscribe(symbols []string, queue int) Subscription {
+	return p.h.Subscribe(symbols, queue)
+}
+
+// FromHub makes the Prices of a hub.
+func FromHub(h *hub.Hub) Prices { return hubPrices{h} }
+
 // Options are the handler's dependencies and settings.
 type Options struct {
 	// AllowedOrigin is the one origin that may open a stream, compared as a whole string.
@@ -41,8 +62,8 @@ type Options struct {
 	Log           *slog.Logger
 	// Limits counts the connections of each user (E5.2). Nil means no limit on connections.
 	Limits *limits.Registry
-	// Hub routes prices to the connection (E5.3). Nil means the stream carries heartbeats only.
-	Hub *hub.Hub
+	// Prices routes prices to the connection (E5.3). Nil means the stream carries heartbeats only.
+	Prices Prices
 	// QueueSize is the number of prices a connection may have waiting before it is dropped as slow (hub.DefaultQueue when zero).
 	QueueSize int
 	// OnOpen is called when a stream opens, with the user id of its ticket and the symbols it asked for (the hook of the layers above).
@@ -58,7 +79,7 @@ type Handler struct {
 	clk           clock.Clock
 	log           *slog.Logger
 	limits        *limits.Registry
-	hub           *hub.Hub
+	prices        Prices
 	queueSize     int
 	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
@@ -69,7 +90,7 @@ type Handler struct {
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, hub: o.Hub, queueSize: o.QueueSize, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, queueSize: o.QueueSize, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -229,8 +250,8 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	// prices: this connection's own queue in the hub; a nil channel blocks for ever in the select, which is what "no prices" needs
 	var prices <-chan hub.Tick
 	var slow <-chan struct{}
-	if h.hub != nil && len(c.symbols) > 0 {
-		sub := h.hub.Subscribe(c.symbols, h.queueSize)
+	if h.prices != nil && len(c.symbols) > 0 {
+		sub := h.prices.Subscribe(c.symbols, h.queueSize)
 		defer sub.Close()
 		prices, slow = sub.Events(), sub.Slow()
 	}

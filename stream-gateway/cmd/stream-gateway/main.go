@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -59,15 +60,20 @@ func run(args []string, getenv func(string) string) int {
 	mux := http.NewServeMux()
 	stream := sse.New(sse.Options{
 		AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log,
-		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Hub: prices,
+		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices),
 	})
 	mux.Handle("/stream", stream)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		if !ticks.Healthy() { // the broker has given no sign of life for two minutes: the prices are not flowing
+	// /healthz: the process is up (what the container's health check and a liveness probe ask: an outage of Kafka is not cured by a restart)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	// /readyz: the prices are flowing. 503 when the broker has given no sign of life for two minutes; the body says what the feed has seen.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		state := ticks.State()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if !state.Healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			return
 		}
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(state)
 	})
 
 	srv := &http.Server{
@@ -92,11 +98,20 @@ func run(args []string, getenv func(string) string) int {
 	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdown); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		log.Error("shutdown", "error", err)
+	if err := srv.Shutdown(shutdown); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Warn("some streams were cut off after the shutdown timeout")
+		} else {
+			log.Error("shutdown", "error", err)
+		}
 		code = 1
 	}
-	<-feedDone
+	select { // the feed stops with the context; do not wait for ever for it
+	case <-feedDone:
+	case <-time.After(5 * time.Second):
+		log.Error("the feed did not stop in time")
+		code = 1
+	}
 	return code
 }
 

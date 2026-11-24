@@ -20,6 +20,12 @@ type Publisher interface {
 // Topic is the Kafka topic of price ticks (contracts/events/topics.yaml).
 const Topic = "ticks"
 
+// maxRecordBytes: a tick is a few hundred bytes; anything bigger is not one and is not even parsed.
+const maxRecordBytes = 16 << 10
+
+// maxAge: a record older than this when it is read (a backlog after a broker outage) is not a live price and is not sent to browsers.
+const maxAge = 30 * time.Second
+
 // stale is how long the feed may go without a sign of life from the broker before it reports itself unhealthy.
 const stale = 2 * time.Minute
 
@@ -31,8 +37,11 @@ type Feed struct {
 	log     *slog.Logger
 	now     func() time.Time
 	lastOK  atomic.Int64 // unix nanoseconds of the last sign of life from the broker
+	lastTk  atomic.Int64 // unix nanoseconds when the last tick was handed to the hub
 	ticks   atomic.Int64
 	skipped atomic.Int64
+	old     atomic.Int64
+	logged  atomic.Int64 // unix nanoseconds of the last fetch error that was logged
 }
 
 // New connects (lazily) to the brokers.
@@ -45,6 +54,7 @@ func New(brokers []string, topic string, pub Publisher, log *slog.Logger, opts .
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
 		kgo.FetchMaxWait(500 * time.Millisecond),
+		kgo.FetchMaxPartitionBytes(256 << 10), // a record is a few hundred bytes: a big fetch is a backlog
 	}
 	cl, err := kgo.NewClient(append(base, opts...)...)
 	if err != nil {
@@ -65,19 +75,13 @@ func (f *Feed) Run(ctx context.Context) error {
 			return nil
 		}
 		fetches.EachError(func(topic string, partition int32, err error) {
-			if ctx.Err() == nil {
-				f.log.Warn("feed fetch failed", "topic", topic, "partition", partition, "error_type", fmt.Sprintf("%T", err)) // the type only
+			now := f.now().UnixNano()
+			if ctx.Err() == nil && now-f.logged.Load() > int64(10*time.Second) { // an outage must not fill the log
+				f.logged.Store(now)
+				f.log.Warn("feed fetch failed", "topic", topic, "partition", partition, "error", err.Error())
 			}
 		})
-		fetches.EachRecord(func(r *kgo.Record) {
-			t, err := Decode(r.Value)
-			if err != nil {
-				f.skipped.Add(1)
-				return
-			}
-			f.ticks.Add(1)
-			f.pub.Publish(t)
-		})
+		fetches.EachRecord(f.handle)
 		if fetches.NumRecords() > 0 || len(fetches.Errors()) == 0 {
 			f.lastOK.Store(f.now().UnixNano()) // the broker answered
 		} else {
@@ -88,6 +92,26 @@ func (f *Feed) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// handle decodes one record and hands the tick to the hub. A record that is too big, not a Tick v1, or old (a backlog) is counted and dropped.
+func (f *Feed) handle(r *kgo.Record) {
+	if len(r.Value) > maxRecordBytes {
+		f.skipped.Add(1)
+		return
+	}
+	if !r.Timestamp.IsZero() && f.now().Sub(r.Timestamp) > maxAge {
+		f.old.Add(1)
+		return
+	}
+	t, err := Decode(r.Value)
+	if err != nil {
+		f.skipped.Add(1)
+		return
+	}
+	f.ticks.Add(1)
+	f.lastTk.Store(f.now().UnixNano())
+	f.pub.Publish(t)
 }
 
 // watchBroker pings the broker now and then, so that an idle topic is not mistaken for a dead broker.
@@ -113,6 +137,27 @@ func (f *Feed) Healthy() bool {
 	return f.now().Sub(time.Unix(0, f.lastOK.Load())) < stale
 }
 
-// Ticks is the number of ticks handed to the hub, and Skipped the number of records that were not valid ticks.
+// State is what the readiness endpoint reports: whether the broker is alive, how many ticks were handed on, how many records were not
+// ticks and how many were too old, and when the last tick came.
+type State struct {
+	Healthy    bool       `json:"healthy"`
+	Ticks      int64      `json:"ticks"`
+	Skipped    int64      `json:"skipped"`
+	Old        int64      `json:"old"`
+	LastTickAt *time.Time `json:"lastTickAt,omitempty"`
+}
+
+// State reports the feed's counters.
+func (f *Feed) State() State {
+	s := State{Healthy: f.Healthy(), Ticks: f.ticks.Load(), Skipped: f.skipped.Load(), Old: f.old.Load()}
+	if ns := f.lastTk.Load(); ns != 0 {
+		t := time.Unix(0, ns).UTC()
+		s.LastTickAt = &t
+	}
+	return s
+}
+
+// Ticks, Skipped and Old are the counters.
 func (f *Feed) Ticks() int64   { return f.ticks.Load() }
 func (f *Feed) Skipped() int64 { return f.skipped.Load() }
+func (f *Feed) Old() int64     { return f.old.Load() }
