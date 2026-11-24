@@ -1,0 +1,190 @@
+// Package sse is the `GET /stream` endpoint (contracts/openapi/stream.yaml, docs/wp/E5.1.md): the handshake with its checks in a fixed
+// order, then a server-sent-events stream with a heartbeat and a hard end after one hour.
+package sse
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/problem"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/ticket"
+)
+
+const (
+	// DefaultHeartbeat is how often a heartbeat event is sent (the contract: every 20 seconds).
+	DefaultHeartbeat = 20 * time.Second
+	// DefaultMaxSession is how long a connection lives (the contract: one hour); the client then gets a new ticket and reconnects.
+	DefaultMaxSession = time.Hour
+	// takeTimeout bounds the one call to the ticket store.
+	takeTimeout = 3 * time.Second
+)
+
+// Options are the handler's dependencies and settings.
+type Options struct {
+	// AllowedOrigin is the one origin that may open a stream, compared as a whole string.
+	AllowedOrigin string
+	Tickets       ticket.Store
+	Clock         clock.Clock
+	Log           *slog.Logger
+	Heartbeat     time.Duration // zero means DefaultHeartbeat
+	MaxSession    time.Duration // zero means DefaultMaxSession
+}
+
+// Handler serves GET /stream.
+type Handler struct {
+	allowedOrigin string
+	tickets       ticket.Store
+	clk           clock.Clock
+	log           *slog.Logger
+	heartbeat     time.Duration
+	maxSession    time.Duration
+}
+
+// New makes the handler.
+func New(o Options) *Handler {
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, heartbeat: o.Heartbeat, maxSession: o.MaxSession}
+	if h.clk == nil {
+		h.clk = clock.Real{}
+	}
+	if h.log == nil {
+		h.log = slog.New(slog.DiscardHandler)
+	}
+	if h.heartbeat <= 0 {
+		h.heartbeat = DefaultHeartbeat
+	}
+	if h.maxSession <= 0 {
+		h.maxSession = DefaultMaxSession
+	}
+	return h
+}
+
+// conn is one accepted connection: who it belongs to (the user id of its ticket, and nothing a client sends) and what it asked for.
+type conn struct {
+	userID  string
+	symbols []string
+}
+
+// ServeHTTP runs the handshake in this order, and each step refuses before the next one happens:
+//  1. the Origin, before anything else is read, so a refused request cannot use up a ticket;
+//  2. the parameters (a malformed ticket never reaches the store);
+//  3. the ticket, taken once with GETDEL; a store that cannot answer is a refusal, never a stream.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqID := newRequestID()
+	log := h.log.With("req", reqID) // never the URL: its query holds the ticket
+
+	if r.Method != http.MethodGet && r.Method != http.MethodOptions {
+		w.Header().Set("Allow", "GET, OPTIONS")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.originAllowed(r) {
+		log.Info("refused", "outcome", "forbidden-origin")
+		problem.Write(w, problem.ForbiddenOrigin)
+		return
+	}
+	h.setCORS(w)
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", "GET")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	p, err := parseParams(r.URL.RawQuery)
+	switch {
+	case errors.Is(err, errTicket):
+		log.Info("refused", "outcome", "ticket-invalid")
+		problem.Write(w, problem.TicketInvalid)
+		return
+	case err != nil:
+		log.Info("refused", "outcome", "validation")
+		problem.Write(w, problem.Validation)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), takeTimeout)
+	userID, err := h.tickets.Take(ctx, p.Ticket)
+	cancel()
+	switch {
+	case errors.Is(err, ticket.ErrNotFound):
+		log.Info("refused", "outcome", "ticket-invalid")
+		problem.Write(w, problem.TicketInvalid)
+		return
+	case err != nil:
+		log.Error("refused", "outcome", "store-error") // fail closed: no ticket, no stream
+		problem.Write(w, problem.Internal)
+		return
+	}
+
+	h.stream(w, r, log, conn{userID: userID, symbols: p.Symbols})
+}
+
+// originAllowed is true only for exactly one Origin header equal to the allowed origin. A missing header, `null`, another case or a
+// trailing slash are all refused.
+func (h *Handler) originAllowed(r *http.Request) bool {
+	values := r.Header.Values("Origin")
+	return h.allowedOrigin != "" && len(values) == 1 && values[0] == h.allowedOrigin
+}
+
+func (h *Handler) setCORS(w http.ResponseWriter) {
+	hd := w.Header()
+	hd.Set("Access-Control-Allow-Origin", h.allowedOrigin)
+	hd.Add("Vary", "Origin")
+}
+
+// stream sends the event stream until the client leaves or the session ends. The timers are registered before the status line is
+// written, so a client that has seen the headers knows they exist (the tests rely on it).
+func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logger, c conn) {
+	rc := http.NewResponseController(w)
+	beats, stopBeats := h.clk.NewTicker(h.heartbeat)
+	defer stopBeats()
+	end, stopEnd := h.clk.After(h.maxSession)
+	defer stopEnd()
+
+	hd := w.Header()
+	hd.Set("Content-Type", "text/event-stream")
+	hd.Set("Cache-Control", "no-store")
+	hd.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	// a comment first, so that a proxy or the browser sees the stream open at once
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil || rc.Flush() != nil {
+		return
+	}
+	log.Info("stream opened")
+	defer log.Info("stream closed")
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-beats:
+			if err := writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
+				return
+			}
+		case <-end:
+			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The session ended after one hour. Get a new ticket and reconnect."}`)
+			return
+		}
+	}
+}
+
+// writeEvent writes one event and flushes it. An error means the client is gone.
+func writeEvent(w http.ResponseWriter, rc *http.ResponseController, name, data string) error {
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+		return err
+	}
+	return rc.Flush()
+}
+
+func newRequestID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
