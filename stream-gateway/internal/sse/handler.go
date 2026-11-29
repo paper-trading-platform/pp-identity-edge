@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -28,27 +29,31 @@ const (
 	DefaultMaxSession = time.Hour
 	// takeTimeout bounds the one call to the ticket store.
 	takeTimeout = 3 * time.Second
-	// writeTimeout bounds every write to a client: a client that stops reading cannot hold its goroutine and socket for ever.
-	writeTimeout = 5 * time.Second
+	// DefaultWriteTimeout bounds every write to a client: a client that stops reading cannot hold its goroutine and socket for ever
+	// (E5.4: the slow-consumer rule).
+	DefaultWriteTimeout = 5 * time.Second
+	// PriceFlushInterval is how often a connection sends its newest price of each symbol (E5.4: at most 4 a second per symbol).
+	PriceFlushInterval = 250 * time.Millisecond
 )
 
 // Prices is where a connection gets its price events from (the hub, in the service; a fake in tests).
 type Prices interface {
-	Subscribe(symbols []string, queue int) Subscription
+	Subscribe(symbols []string) Subscription
+	// NoteSlow counts a connection dropped because its socket stopped taking data (also one that has no prices).
+	NoteSlow()
 }
 
-// Subscription is one connection's view of Prices: its own queue, a signal that it was dropped as slow, and the way out.
+// Subscription is one connection's view of Prices: Take returns the newest pending tick of each symbol (conflation, E5.4), and Close
+// is the way out.
 type Subscription interface {
-	Events() <-chan hub.Tick
-	Slow() <-chan struct{}
+	Take() []hub.Tick
 	Close()
 }
 
 type hubPrices struct{ h *hub.Hub }
 
-func (p hubPrices) Subscribe(symbols []string, queue int) Subscription {
-	return p.h.Subscribe(symbols, queue)
-}
+func (p hubPrices) Subscribe(symbols []string) Subscription { return p.h.Subscribe(symbols) }
+func (p hubPrices) NoteSlow()                               { p.h.NoteSlow() }
 
 // FromHub makes the Prices of a hub.
 func FromHub(h *hub.Hub) Prices { return hubPrices{h} }
@@ -64,8 +69,10 @@ type Options struct {
 	Limits *limits.Registry
 	// Prices routes prices to the connection (E5.3). Nil means the stream carries heartbeats only.
 	Prices Prices
-	// QueueSize is the number of prices a connection may have waiting before it is dropped as slow (hub.DefaultQueue when zero).
-	QueueSize int
+	// FlushInterval is how often the newest prices are sent (PriceFlushInterval when zero).
+	FlushInterval time.Duration
+	// WriteTimeout bounds every write; a client that does not take data within it is dropped (DefaultWriteTimeout when zero).
+	WriteTimeout time.Duration
 	// OnOpen is called when a stream opens, with the user id of its ticket and the symbols it asked for (the hook of the layers above).
 	OnOpen     func(userID string, symbols []string)
 	Heartbeat  time.Duration // zero means DefaultHeartbeat
@@ -80,7 +87,8 @@ type Handler struct {
 	log           *slog.Logger
 	limits        *limits.Registry
 	prices        Prices
-	queueSize     int
+	flushEvery    time.Duration
+	writeTimeout  time.Duration
 	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
 	maxSession    time.Duration
@@ -90,12 +98,18 @@ type Handler struct {
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, queueSize: o.QueueSize, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, flushEvery: o.FlushInterval, writeTimeout: o.WriteTimeout, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
 	if h.log == nil {
 		h.log = slog.New(slog.DiscardHandler)
+	}
+	if h.flushEvery <= 0 {
+		h.flushEvery = PriceFlushInterval
+	}
+	if h.writeTimeout <= 0 {
+		h.writeTimeout = DefaultWriteTimeout
 	}
 	if h.heartbeat <= 0 {
 		h.heartbeat = DefaultHeartbeat
@@ -237,7 +251,7 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	hd.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	// a comment first, so that a proxy or the browser sees the stream open at once
-	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(h.writeTimeout))
 	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil || rc.Flush() != nil {
 		return
 	}
@@ -247,13 +261,25 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	log.Info("stream opened")
 	defer log.Info("stream closed")
 
-	// prices: this connection's own queue in the hub; a nil channel blocks for ever in the select, which is what "no prices" needs
-	var prices <-chan hub.Tick
-	var slow <-chan struct{}
+	// prices: this connection's own slots in the hub (the newest tick per symbol), flushed on the connection's own ticker. A nil channel
+	// blocks for ever in the select, which is what "no prices" needs, and no ticker is made for a connection without symbols.
+	var flush <-chan time.Time
+	var sub Subscription
 	if h.prices != nil && len(c.symbols) > 0 {
-		sub := h.prices.Subscribe(c.symbols, h.queueSize)
+		var stopFlush func()
+		flush, stopFlush = h.clk.NewTicker(h.flushEvery)
+		defer stopFlush()
+		sub = h.prices.Subscribe(c.symbols)
 		defer sub.Close()
-		prices, slow = sub.Events(), sub.Slow()
+	}
+	// a write that failed on its deadline means the client stopped reading: count it, log the outcome, and end only this connection
+	dropped := func(err error) {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if h.prices != nil {
+				h.prices.NoteSlow()
+			}
+			log.Info("dropped", "outcome", "slow-consumer")
+		}
 	}
 
 	for {
@@ -261,21 +287,22 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 		case <-r.Context().Done():
 			return
 		case <-beats:
-			if err := writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
+			if err := h.writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
+				dropped(err)
 				return
 			}
-		case t := <-prices:
-			if err := writeEvent(w, rc, "price", priceJSON(t)); err != nil {
-				return
+		case <-flush:
+			for _, t := range sub.Take() {
+				if err := h.writeEvent(w, rc, "price", priceJSON(t)); err != nil {
+					dropped(err)
+					return
+				}
 			}
-		case <-slow:
-			_ = writeEvent(w, rc, "stream-error", `{"code":"slow-consumer","message":"The connection fell too far behind and was closed. Reconnect with a new ticket."}`)
-			return
 		case <-h.done:
-			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The server is restarting. Get a new ticket and reconnect."}`)
+			_ = h.writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The server is restarting. Get a new ticket and reconnect."}`)
 			return
 		case <-end:
-			_ = writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The session ended after one hour. Get a new ticket and reconnect."}`)
+			_ = h.writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The session ended after one hour. Get a new ticket and reconnect."}`)
 			return
 		}
 	}
@@ -293,8 +320,8 @@ func priceJSON(t hub.Tick) string {
 }
 
 // writeEvent writes one event and flushes it. An error means the client is gone.
-func writeEvent(w http.ResponseWriter, rc *http.ResponseController, name, data string) error {
-	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout)) // a writer without deadlines (a test recorder) answers ErrNotSupported: ignored
+func (h *Handler) writeEvent(w http.ResponseWriter, rc *http.ResponseController, name, data string) error {
+	_ = rc.SetWriteDeadline(time.Now().Add(h.writeTimeout)) // a writer without deadlines (a test recorder) answers ErrNotSupported: ignored
 	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
 		return err
 	}

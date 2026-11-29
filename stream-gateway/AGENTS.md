@@ -7,9 +7,9 @@ Thousands of clients get fresh prices at most 4 times a second per symbol. One s
 
 ## Strategy
 - **Secure handshake (E5.1).** `GETDEL` the ticket atomically, check `Origin`, heartbeat every 20 s, and end the session at 1 h.
-- **A hub with per-client queues (E5.3).** One consumer feeds a hub, the hub routes by symbol, and each client has its own bounded buffer and writer goroutine.
-- **Conflation (E5.4).** Per client, keep the newest price per symbol and flush every 250 ms. Tested with a fake clock.
-- **Drop the slow, protect the rest (E5.5).** A write deadline plus a bounded buffer; overflow disconnects that client only.
+- **A hub with per-client slots (E5.3, E5.4).** One consumer feeds a hub, the hub routes by symbol, and each client has its own newest-tick slot per symbol and one writer.
+- **Conflation (E5.4).** Per client, keep the newest price per symbol and flush every 250 ms (a ticker per connection). Tested with a fake clock.
+- **Drop the slow, protect the rest (E5.4, E5.5 folded in).** A write deadline plus a buffer bounded by construction; a stalled client is disconnected, nobody else is affected.
 - **Order events are different (E5.6).** They are never conflated or dropped, are routed to the owner's connections only, and carry a rising sequence id (later used for `Last-Event-ID` resume, E16.2).
 
 ## Planned layout
@@ -21,8 +21,7 @@ Thousands of clients get fresh prices at most 4 times a second per symbol. One s
 | E5.1 | SSE endpoint | E1.6 |
 | E5.2 | Subscription limits (20 symbols, 3 connections) | E5.1 |
 | E5.3 ★ | Price hub | E5.1, E0.3 |
-| E5.4 ★ | Conflation | E5.3 |
-| E5.5 ★ | Slow-consumer rules | E5.3 |
+| E5.4 ★ | Conflation and slow-consumer rules (E5.5 folded in) | E5.3 |
 | E5.6 | Order event channel | E5.1, E6.6 |
 | E9.6 | Anomaly push (Extended) | E5.3, E9.3 |
 | E16.2 | Resume after reconnect (Extended) | E5.6 |

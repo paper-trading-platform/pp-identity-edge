@@ -127,7 +127,7 @@ func TestATickProducedToTheTopicReachesASubscribedClient(t *testing.T) {
 	produce(t, brokers, topic, tickEvent("BTCUSDT", 1, "1.00000000"))
 
 	h := hub.New()
-	client := h.Subscribe([]string{"BTCUSDT"}, 100)
+	client := h.Subscribe([]string{"BTCUSDT"})
 	f, err := New(brokers, topic, h, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -137,32 +137,27 @@ func TestATickProducedToTheTopicReachesASubscribedClient(t *testing.T) {
 	go func() { _ = f.Run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
 
-	// poison records and then two good ticks: the poison is skipped and counted, the good ones arrive in order
+	// poison records and then two good ticks: the poison is skipped and counted; the client holds the newest tick (E5.4 conflates 2 and 3)
 	deadline := time.Now().Add(60 * time.Second)
 	var got []hub.Tick
-	for next := 2; len(got) < 2 && time.Now().Before(deadline); next += 0 {
+	for len(got) < 1 && time.Now().Before(deadline) {
 		produce(t, brokers, topic, "not json at all", `{"type":"Tick"}`, tickEvent("BTCUSDT", 2, "65432.10987654"), tickEvent("BTCUSDT", 3, "65433.00000000"))
 		time.Sleep(2 * time.Second)
-		for {
-			select {
-			case tk := <-client.Events():
-				got = append(got, tk)
-				continue
-			default:
-			}
-			break
+		got = append(got, client.Take()...) // conflated: the newest tick per symbol
+	}
+	if len(got) < 1 {
+		t.Fatalf("received no tick (skipped so far: %d)", f.Skipped())
+	}
+	for i, tk := range got {
+		if tk.Seq < 2 {
+			t.Fatalf("tick %+v: the tick from before the start must not be delivered", tk)
 		}
-	}
-	if len(got) < 2 {
-		t.Fatalf("received %d ticks, want at least 2 (skipped so far: %d)", len(got), f.Skipped())
-	}
-	if got[0].Seq != 2 || got[0].Price != "65432.10987654" {
-		t.Fatalf("the first tick is %+v: the tick from before the start must not be delivered", got[0])
-	}
-	for i := 1; i < len(got); i++ {
-		if got[i].Seq <= got[i-1].Seq {
+		if i > 0 && tk.Seq <= got[i-1].Seq {
 			t.Fatalf("not in order: %+v", got)
 		}
+	}
+	if last := got[len(got)-1]; last.Seq != 3 || last.Price != "65433.00000000" {
+		t.Fatalf("the newest tick is %+v, want seq 3", last)
 	}
 	if f.Skipped() < 2 {
 		t.Fatalf("%d records skipped, want the poison counted", f.Skipped())

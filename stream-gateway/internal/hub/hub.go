@@ -1,28 +1,22 @@
-// Package hub routes ticks to the connections subscribed to their symbol (docs/wp/E5.3.md). It knows nothing about HTTP or Kafka.
+// Package hub routes ticks to the connections subscribed to their symbol (docs/wp/E5.3.md, E5.4.md). It knows nothing about HTTP or Kafka.
 //
-// Publish never blocks and never writes to a socket: for each subscriber it does a non-blocking send to that client's own bounded queue.
-// A burst can fill a queue for a moment: the tick that does not fit is dropped (the next one carries the newer price; conflation, E5.4,
-// makes this the rule). Only a queue that stays full for DefaultGrace, which means the client has stopped reading, disconnects the
-// client as slow, and the others are never affected. The routing table is copy-on-write, so Publish holds the lock only to read a slice
-// and never while it sends.
+// Conflation (E5.4): each client holds at most one pending tick per symbol it follows, the newest. Publish overwrites that slot and
+// never blocks and never writes to a socket; the connection's writer takes the slots on its own 250 ms timer (Take). Memory per client
+// is therefore bounded by its number of symbols (at most 20), and a client that stops reading cannot back anything up: the writer's
+// write deadline (internal/sse) is what drops a stalled socket, and it reports it with NoteSlow. The routing table is copy-on-write, so
+// Publish holds the lock only to read a slice and never while it works.
 package hub
 
 import (
+	"sort"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
-const (
-	// DefaultQueue is how many ticks one client may have waiting.
-	DefaultQueue = 256
-	// DefaultGrace is how long a queue may stay full, continuously, before its client counts as slow and is disconnected.
-	DefaultGrace = 2 * time.Second
-	// SeqWindow is how far behind its newest tick a tick of the same symbol may be and still count as a redelivery to drop. A tick further
-	// back (or from another dataset) means the replay started again: it is accepted and the guard starts over, so that a long-lived
-	// connection is not silenced for up to an hour by a restart.
-	SeqWindow = 1000
-)
+// SeqWindow is how far behind its newest tick a tick of the same symbol may be and still count as a redelivery to drop. A tick further
+// back (or from another dataset) means the replay started again: it is accepted and the guard starts over, so that a long-lived
+// connection is not silenced for up to an hour by a restart.
+const SeqWindow = 1000
 
 // Tick is the part of a Tick event the stream sends: the symbol, the price as the 8-decimal string it came as, and the ordering fields.
 // Dataset says which replay it belongs to (it is not sent to browsers).
@@ -38,20 +32,13 @@ type Tick struct {
 type Hub struct {
 	mu       sync.RWMutex
 	bySymbol map[string][]*Client // every slice is replaced, never edited in place
-	now      func() time.Time
-	grace    time.Duration
 	clients  atomic.Int64
 	slow     atomic.Int64
 	dropped  atomic.Int64
 }
 
-// New makes an empty hub with the real clock and the default grace.
-func New() *Hub { return NewWith(time.Now, DefaultGrace) }
-
-// NewWith makes a hub with an injected clock and grace (tests).
-func NewWith(now func() time.Time, grace time.Duration) *Hub {
-	return &Hub{bySymbol: map[string][]*Client{}, now: now, grace: grace}
-}
+// New makes an empty hub.
+func New() *Hub { return &Hub{bySymbol: map[string][]*Client{}} }
 
 type seen struct {
 	seq     int64
@@ -62,22 +49,16 @@ type seen struct {
 type Client struct {
 	hub     *Hub
 	symbols []string
-	queue   chan Tick
-	slow    chan struct{}
 
-	mu        sync.Mutex // guards the fields below; never held across anything that can block
-	last      map[string]seen
-	fullSince time.Time
-	closed    bool
-	slowSet   bool
+	mu      sync.Mutex // guards the fields below; never held across anything that can block
+	last    map[string]seen
+	pending map[string]Tick
+	closed  bool
 }
 
-// Subscribe registers a client for the symbols with a queue of the given size (DefaultQueue when zero or less).
-func (h *Hub) Subscribe(symbols []string, queue int) *Client {
-	if queue <= 0 {
-		queue = DefaultQueue
-	}
-	c := &Client{hub: h, symbols: append([]string(nil), symbols...), queue: make(chan Tick, queue), slow: make(chan struct{}), last: map[string]seen{}}
+// Subscribe registers a client for the symbols.
+func (h *Hub) Subscribe(symbols []string) *Client {
+	c := &Client{hub: h, symbols: append([]string(nil), symbols...), last: map[string]seen{}, pending: map[string]Tick{}}
 	h.mu.Lock()
 	for _, s := range c.symbols {
 		next := make([]*Client, len(h.bySymbol[s]), len(h.bySymbol[s])+1)
@@ -89,11 +70,29 @@ func (h *Hub) Subscribe(symbols []string, queue int) *Client {
 	return c
 }
 
-// Events is the client's queue. It is never closed: a client stops reading when it is Closed, when Slow closes, or when its own context ends.
-func (c *Client) Events() <-chan Tick { return c.queue }
+// Take returns the pending ticks, the newest of each symbol in symbol order, and empties the slots.
+func (c *Client) Take() []Tick {
+	c.mu.Lock()
+	if len(c.pending) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	out := make([]Tick, 0, len(c.pending))
+	for s, t := range c.pending {
+		out = append(out, t)
+		delete(c.pending, s)
+	}
+	c.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Symbol < out[j].Symbol })
+	return out
+}
 
-// Slow is closed when the hub disconnected the client because its queue stayed full.
-func (c *Client) Slow() <-chan struct{} { return c.slow }
+// Pending is the number of ticks waiting (at most one per symbol).
+func (c *Client) Pending() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pending)
+}
 
 // Close unsubscribes the client. Safe to call more than once and from any goroutine.
 func (c *Client) Close() {
@@ -103,6 +102,7 @@ func (c *Client) Close() {
 		return
 	}
 	c.closed = true
+	c.pending = map[string]Tick{}
 	c.mu.Unlock()
 	c.hub.remove(c)
 }
@@ -127,56 +127,31 @@ func (h *Hub) remove(c *Client) {
 	h.mu.Unlock()
 }
 
-// offer hands one tick to the client without ever blocking. It returns false when the client has been full for longer than the grace
-// and must be dropped.
-func (c *Client) offer(t Tick, now time.Time, grace time.Duration) (keep bool, dropped bool) {
+// offer puts the tick in the client's slot for its symbol, replacing an older pending tick (that one is conflated away).
+func (c *Client) offer(t Tick) (conflated bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.slowSet {
-		return true, false // already leaving
+	if c.closed {
+		return false
 	}
 	if prev, ok := c.last[t.Symbol]; ok && prev.dataset == t.Dataset && t.Seq <= prev.seq && prev.seq-t.Seq < SeqWindow {
-		return true, false // a late or repeated tick: the client has seen this or a newer one
+		return false // a late or repeated tick: the client has seen this or a newer one
 	}
-	select {
-	case c.queue <- t:
-		c.last[t.Symbol] = seen{seq: t.Seq, dataset: t.Dataset} // a restart (another dataset, or far back) starts the guard over
-		c.fullSince = time.Time{}
-		return true, false
-	default:
-		// full: this tick is dropped, the next carries a newer price; only a queue that never gets room for the whole grace is a dead client
-		if c.fullSince.IsZero() {
-			c.fullSince = now
-		}
-		if now.Sub(c.fullSince) >= grace {
-			c.slowSet = true
-			close(c.slow)
-			return false, true
-		}
-		return true, true
-	}
+	_, conflated = c.pending[t.Symbol]
+	c.pending[t.Symbol] = t
+	c.last[t.Symbol] = seen{seq: t.Seq, dataset: t.Dataset} // a restart (another dataset, or far back) starts the guard over
+	return conflated
 }
 
-// Publish delivers the tick to every client subscribed to its symbol. It never blocks: a tick that does not fit a full queue is dropped
-// for that client, a client whose queue stays full is disconnected as slow, and everybody else gets the tick.
+// Publish delivers the tick to every client subscribed to its symbol. It never blocks.
 func (h *Hub) Publish(t Tick) {
 	h.mu.RLock()
 	subscribers := h.bySymbol[t.Symbol] // a snapshot: the slice is never edited in place
 	h.mu.RUnlock()
-	now := h.now()
-	var slow []*Client
 	for _, c := range subscribers {
-		keep, dropped := c.offer(t, now, h.grace)
-		if dropped {
+		if c.offer(t) {
 			h.dropped.Add(1)
 		}
-		if !keep {
-			slow = append(slow, c)
-		}
-	}
-	for _, c := range slow {
-		h.slow.Add(1)
-		c.Close()
 	}
 }
 
@@ -190,8 +165,12 @@ func (h *Hub) Symbols() int {
 	return len(h.bySymbol)
 }
 
-// SlowDisconnects is how many clients were dropped for a queue that stayed full, since the start.
+// NoteSlow records that a connection's writer gave up on its client because the socket stopped taking data (any connection, with
+// or without prices).
+func (h *Hub) NoteSlow() { h.slow.Add(1) }
+
+// SlowDisconnects is how many clients were dropped because their socket stopped taking data, since the start.
 func (h *Hub) SlowDisconnects() int64 { return h.slow.Load() }
 
-// DroppedTicks is how many ticks did not fit a full queue, since the start.
+// DroppedTicks is how many ticks were conflated away (replaced by a newer tick before the client took them), since the start.
 func (h *Hub) DroppedTicks() int64 { return h.dropped.Load() }

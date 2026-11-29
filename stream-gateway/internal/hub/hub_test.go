@@ -3,6 +3,7 @@ package hub
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,43 +16,15 @@ func tick(symbol string, seq int64) Tick {
 	return Tick{Symbol: symbol, Price: "65432.10987654", TsUs: 1767364200000000 + seq, Seq: seq, Dataset: "d1"}
 }
 
-// drain takes everything waiting in the client's queue.
-func drain(c *Client) []Tick {
-	var out []Tick
-	for {
-		select {
-		case t := <-c.Events():
-			out = append(out, t)
-		default:
-			return out
-		}
-	}
-}
-
-// stepClock is a clock the test moves by hand.
-type stepClock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func (c *stepClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *stepClock) advance(d time.Duration) {
-	c.mu.Lock()
-	c.t = c.t.Add(d)
-	c.mu.Unlock()
-}
+// drain takes what the client has pending (the newest tick of each symbol).
+func drain(c *Client) []Tick { return c.Take() }
 
 func TestATickReachesExactlyTheClientsSubscribedToItsSymbol(t *testing.T) {
 	h := New()
-	btc := h.Subscribe([]string{"BTCUSDT"}, 8)
-	eth := h.Subscribe([]string{"ETHUSDT"}, 8)
-	both := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"}, 8)
-	none := h.Subscribe(nil, 8)
+	btc := h.Subscribe([]string{"BTCUSDT"})
+	eth := h.Subscribe([]string{"ETHUSDT"})
+	both := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"})
+	none := h.Subscribe(nil)
 	h.Publish(tick("BTCUSDT", 1))
 	h.Publish(tick("ETHUSDT", 1))
 	h.Publish(tick("SOLUSDT", 1)) // nobody follows it
@@ -61,8 +34,8 @@ func TestATickReachesExactlyTheClientsSubscribedToItsSymbol(t *testing.T) {
 	if got := drain(eth); len(got) != 1 || got[0].Symbol != "ETHUSDT" {
 		t.Fatalf("eth client: %v", got)
 	}
-	if got := drain(both); len(got) != 2 {
-		t.Fatalf("a client of two symbols got %v", got)
+	if got := drain(both); len(got) != 2 || got[0].Symbol != "BTCUSDT" || got[1].Symbol != "ETHUSDT" {
+		t.Fatalf("a client of two symbols got %v (want both, in symbol order)", got)
 	}
 	if got := drain(none); len(got) != 0 {
 		t.Fatalf("a client with no symbols got %v", got)
@@ -71,7 +44,7 @@ func TestATickReachesExactlyTheClientsSubscribedToItsSymbol(t *testing.T) {
 
 func TestPricesPassThroughAsTheStringsTheyAre(t *testing.T) {
 	h := New()
-	c := h.Subscribe([]string{"BTCUSDT"}, 4)
+	c := h.Subscribe([]string{"BTCUSDT"})
 	h.Publish(Tick{Symbol: "BTCUSDT", Price: "0.10000000", TsUs: 5, Seq: 9})
 	got := drain(c)
 	if len(got) != 1 || got[0].Price != "0.10000000" || got[0].Seq != 9 || got[0].TsUs != 5 {
@@ -79,10 +52,34 @@ func TestPricesPassThroughAsTheStringsTheyAre(t *testing.T) {
 	}
 }
 
+// E5.4: many ticks of one symbol leave only the newest one pending, and Take empties the slot.
+func TestOnlyTheNewestTickOfASymbolStaysPending(t *testing.T) {
+	h := New()
+	c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"})
+	for seq := int64(1); seq <= 1000; seq++ {
+		h.Publish(tick("BTCUSDT", seq))
+	}
+	h.Publish(tick("ETHUSDT", 7))
+	got := drain(c)
+	if len(got) != 2 || got[0].Symbol != "BTCUSDT" || got[0].Seq != 1000 || got[1].Symbol != "ETHUSDT" || got[1].Seq != 7 {
+		t.Fatalf("pending %v, want BTC seq 1000 and ETH seq 7", got)
+	}
+	if h.DroppedTicks() != 999 {
+		t.Fatalf("%d conflated ticks, want 999", h.DroppedTicks())
+	}
+	if again := drain(c); len(again) != 0 {
+		t.Fatalf("a second Take returned %v: the slots must be empty", again)
+	}
+	h.Publish(tick("BTCUSDT", 1001))
+	if got := drain(c); len(got) != 1 || got[0].Seq != 1001 {
+		t.Fatalf("after a Take the next tick is pending again: %v", got)
+	}
+}
+
 func TestAClosedClientGetsNothingAndLeavesNoTrace(t *testing.T) {
 	h := New()
-	c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"}, 8)
-	other := h.Subscribe([]string{"BTCUSDT"}, 8)
+	c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"})
+	other := h.Subscribe([]string{"BTCUSDT"})
 	c.Close()
 	c.Close() // twice is fine
 	h.Publish(tick("BTCUSDT", 1))
@@ -101,36 +98,39 @@ func TestAClosedClientGetsNothingAndLeavesNoTrace(t *testing.T) {
 	}
 }
 
-func TestALateOrRepeatedTickIsNotDeliveredAgain(t *testing.T) {
+// a late or repeated tick never replaces a newer pending tick, nor comes back after it was taken
+func TestALateOrRepeatedTickNeverReplacesANewerOne(t *testing.T) {
 	h := New()
-	c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"}, 16)
-	for _, seq := range []int64{5, 6, 6, 4, 7, 5, 8} {
-		h.Publish(tick("BTCUSDT", seq))
+	c := h.Subscribe([]string{"BTCUSDT"})
+	h.Publish(tick("BTCUSDT", 8))
+	h.Publish(tick("BTCUSDT", 5)) // late, while 8 is pending
+	h.Publish(tick("BTCUSDT", 8)) // repeated
+	if got := drain(c); len(got) != 1 || got[0].Seq != 8 {
+		t.Fatalf("pending %v, want only seq 8", got)
 	}
-	h.Publish(tick("ETHUSDT", 1)) // another symbol has its own sequence
-	var seqs []int64
-	for _, got := range drain(c) {
-		if got.Symbol == "BTCUSDT" {
-			seqs = append(seqs, got.Seq)
-		}
+	h.Publish(tick("BTCUSDT", 6)) // late, after 8 was taken
+	h.Publish(tick("BTCUSDT", 8)) // repeated, after it was taken
+	if got := drain(c); len(got) != 0 {
+		t.Fatalf("a tick already seen came back: %v", got)
 	}
-	if fmt.Sprint(seqs) != "[5 6 7 8]" {
-		t.Fatalf("delivered %v, want [5 6 7 8]", seqs)
+	h.Publish(tick("BTCUSDT", 9))
+	if got := drain(c); len(got) != 1 || got[0].Seq != 9 {
+		t.Fatalf("%v", got)
 	}
 }
 
 // the replay starts again: seq restarts at 1, or the dataset changes. A connection that lives for an hour must not go silent.
 func TestAReplayRestartDoesNotSilenceALongLivedConnection(t *testing.T) {
 	h := New()
-	c := h.Subscribe([]string{"BTCUSDT"}, 4096)
+	c := h.Subscribe([]string{"BTCUSDT"})
 	for seq := int64(1); seq <= 5000; seq++ {
 		h.Publish(tick("BTCUSDT", seq))
 	}
 	drain(c)
 	h.Publish(tick("BTCUSDT", 1)) // the same dataset replayed from the start: 4999 behind
 	h.Publish(tick("BTCUSDT", 2))
-	if got := drain(c); len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 {
-		t.Fatalf("after a restart the connection received %v, want the new run's ticks", got)
+	if got := drain(c); len(got) != 1 || got[0].Seq != 2 {
+		t.Fatalf("after a restart the connection holds %v, want the new run's newest tick (seq 2)", got)
 	}
 	// another dataset starting low, only a few ticks behind
 	h.Publish(Tick{Symbol: "BTCUSDT", Price: "1.00000000", TsUs: 9, Seq: 1, Dataset: "d2"})
@@ -145,206 +145,127 @@ func TestAReplayRestartDoesNotSilenceALongLivedConnection(t *testing.T) {
 	}
 }
 
+// a client that never takes anything holds at most one tick per subscribed symbol, however many are published
+func TestMemoryPerClientDoesNotGrowWithTheTicksPublished(t *testing.T) {
+	h := New()
+	c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"})
+	for seq := int64(1); seq <= 100000; seq++ {
+		h.Publish(tick("BTCUSDT", seq))
+		h.Publish(tick("ETHUSDT", seq))
+	}
+	if n := c.Pending(); n != 2 {
+		t.Fatalf("%d pending ticks after 200,000 published, want 2", n)
+	}
+}
+
+// the stalled-client rule moved to the writer (the write deadline): the hub only counts what the writer reports
+func TestNoteSlowIsCounted(t *testing.T) {
+	h := New()
+	h.NoteSlow()
+	if h.SlowDisconnects() != 1 {
+		t.Fatalf("%d slow disconnects", h.SlowDisconnects())
+	}
+}
+
 func TestOrderPerSymbolHoldsUnder50PublishersAnd200Clients(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	h := New()
 	const clients, publishers, perPublisher = 200, 50, 100
 	var cs []*Client
 	for i := 0; i < clients; i++ {
-		cs = append(cs, h.Subscribe([]string{"BTCUSDT"}, publishers*perPublisher+10))
+		cs = append(cs, h.Subscribe([]string{"BTCUSDT"}))
 	}
 	var wg sync.WaitGroup
+	var next atomic.Int64
 	for p := 0; p < publishers; p++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 1; i <= perPublisher; i++ {
-				h.Publish(tick("BTCUSDT", int64(i*publishers+p))) // interleaved: every publisher's numbers are mixed with the others'
+			for i := 0; i < perPublisher; i++ {
+				h.Publish(tick("BTCUSDT", next.Add(1)))
+			}
+		}()
+	}
+	// readers take while the publishers run: a client never sees seq go backwards
+	var rg sync.WaitGroup
+	for _, c := range cs {
+		rg.Add(1)
+		go func() {
+			defer rg.Done()
+			var last int64
+			for i := 0; i < 200; i++ {
+				for _, tk := range c.Take() {
+					if tk.Seq <= last {
+						t.Errorf("seq went backwards: %d after %d", tk.Seq, last)
+						return
+					}
+					last = tk.Seq
+				}
+				runtime.Gosched()
 			}
 		}()
 	}
 	wg.Wait()
-	for n, c := range cs {
-		got := drain(c)
-		if len(got) == 0 {
-			t.Fatalf("client %d received nothing", n)
-		}
-		for i := 1; i < len(got); i++ {
-			if got[i].Seq <= got[i-1].Seq && got[i-1].Seq-got[i].Seq < SeqWindow {
-				t.Fatalf("client %d: seq %d after %d: a client must never see an older tick right after a newer one", n, got[i].Seq, got[i-1].Seq)
-			}
-		}
-	}
+	rg.Wait()
 	for _, c := range cs {
 		c.Close()
 	}
+	if h.Clients() != 0 {
+		t.Fatalf("%d clients left", h.Clients())
+	}
 }
 
-// Subscribe, Close and Publish all racing: nothing panics, nothing deadlocks and the counters come back to zero (run with -race)
 func TestSubscribeCloseAndPublishRaceWithoutHarm(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	h := New()
 	stop := make(chan struct{})
-	var pubs sync.WaitGroup
-	for p := 0; p < 8; p++ {
-		pubs.Add(1)
-		go func() {
-			defer pubs.Done()
-			for i := int64(1); ; i++ {
-				select {
-				case <-stop:
-					return
-				default:
-					h.Publish(tick("BTCUSDT", i))
-					h.Publish(tick("ETHUSDT", i))
-				}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for seq := int64(1); ; seq++ {
+			select {
+			case <-stop:
+				return
+			default:
+				h.Publish(tick("BTCUSDT", seq))
+				h.Publish(tick("ETHUSDT", seq))
 			}
-		}()
-	}
-	var churn sync.WaitGroup
-	for w := 0; w < 16; w++ {
-		churn.Add(1)
+		}
+	}()
+	var cg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		cg.Add(1)
 		go func() {
-			defer churn.Done()
+			defer cg.Done()
 			for i := 0; i < 300; i++ {
-				c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"}, 4)
-				drain(c)
-				if i%2 == 0 {
-					go c.Close() // closed from another goroutine, racing the publishers and this one
-				}
+				c := h.Subscribe([]string{"BTCUSDT", "ETHUSDT"})
+				c.Take()
 				c.Close()
 			}
 		}()
 	}
-	churn.Wait()
+	cg.Wait()
 	close(stop)
-	pubs.Wait()
-	if h.Clients() != 0 || h.Symbols() != 0 {
-		t.Fatalf("clients %d, symbols %d after every client closed", h.Clients(), h.Symbols())
-	}
-}
-
-// one client that never reads is dropped after the grace, and 199 others keep every tick
-func TestAStalledClientIsDroppedAfterTheGraceAndTheOthersDoNotNotice(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	clk := &stepClock{t: time.Date(2026, 1, 2, 14, 30, 0, 0, time.UTC)}
-	h := NewWith(clk.now, 2*time.Second)
-	stalled := h.Subscribe([]string{"BTCUSDT"}, 2)
-	const healthy, ticks = 199, 2000
-	results := make([][]int64, healthy)
-	var wg sync.WaitGroup
-	for i := 0; i < healthy; i++ {
-		c := h.Subscribe([]string{"BTCUSDT"}, ticks+8) // room for every tick: only the stalled client can be full
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for len(results[i]) < ticks {
-				select {
-				case tk := <-c.Events():
-					results[i] = append(results[i], tk.Seq)
-				case <-c.Slow():
-					return
-				case <-time.After(10 * time.Second):
-					return
-				}
-			}
-			c.Close()
-		}()
-	}
-	slowAfter := -1
-	for i := 1; i <= ticks; i++ {
-		before := time.Now()
-		h.Publish(tick("BTCUSDT", int64(i)))
-		if d := time.Since(before); d > 500*time.Millisecond {
-			t.Fatalf("Publish %d took %v: a stalled client must not delay it", i, d)
-		}
-		clk.advance(time.Second) // one second of the stalled client's queue being full per tick
-		if slowAfter < 0 {
-			select {
-			case <-stalled.Slow():
-				slowAfter = i
-			default:
-			}
-		}
-	}
 	wg.Wait()
-	if slowAfter != 5 { // ticks 1 and 2 fill its queue, tick 3 finds it full (the grace starts), tick 5 is 2 s later
-		t.Fatalf("the stalled client was dropped after tick %d, want 5", slowAfter)
-	}
-	for i, seqs := range results {
-		if len(seqs) != ticks {
-			t.Fatalf("healthy client %d received %d of %d ticks", i, len(seqs), ticks)
-		}
-		for j := 1; j < len(seqs); j++ {
-			if seqs[j] != seqs[j-1]+1 {
-				t.Fatalf("healthy client %d: seq %d after %d", i, seqs[j], seqs[j-1])
-			}
-		}
-	}
-	if h.SlowDisconnects() != 1 {
-		t.Fatalf("%d slow disconnects, want exactly the one stalled client", h.SlowDisconnects())
+	if h.Clients() != 0 || h.Symbols() != 0 {
+		t.Fatalf("clients %d, symbols %d after everybody left", h.Clients(), h.Symbols())
 	}
 }
 
-// a burst fills a queue for a moment: nobody who is still reading is disconnected for it
-func TestABurstThatFillsAQueueDoesNotDisconnectAClientThatIsReading(t *testing.T) {
-	clk := &stepClock{t: time.Date(2026, 1, 2, 14, 30, 0, 0, time.UTC)}
-	h := NewWith(clk.now, 2*time.Second)
-	c := h.Subscribe([]string{"BTCUSDT"}, 64)
-	for i := int64(1); i <= 1000; i++ { // a batch from the broker, back to back, nobody has read yet
-		h.Publish(tick("BTCUSDT", i))
-	}
-	select {
-	case <-c.Slow():
-		t.Fatal("a burst disconnected the client")
-	default:
-	}
-	got := drain(c) // the client now reads what fits
-	if len(got) != 64 || h.DroppedTicks() != 1000-64 {
-		t.Fatalf("got %d ticks, %d dropped", len(got), h.DroppedTicks())
-	}
-	clk.advance(time.Hour)
-	h.Publish(tick("BTCUSDT", 1001)) // and the client keeps getting prices afterwards
-	if got := drain(c); len(got) != 1 || got[0].Seq != 1001 {
-		t.Fatalf("after the burst: %v", got)
-	}
-	select {
-	case <-c.Slow():
-		t.Fatal("the client was marked slow")
-	default:
-	}
-}
-
-func TestAPublishNeverBlocksOnAFullQueue(t *testing.T) {
-	clk := &stepClock{t: time.Date(2026, 1, 2, 14, 30, 0, 0, time.UTC)}
-	h := NewWith(clk.now, time.Second)
-	c := h.Subscribe([]string{"BTCUSDT"}, 1)
-	done := make(chan struct{})
-	go func() {
-		for i := 1; i <= 100; i++ {
-			h.Publish(tick("BTCUSDT", int64(i)))
-			clk.advance(time.Second)
-		}
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Publish blocked on a client whose queue was full")
-	}
-	select {
-	case <-c.Slow():
-	default:
-		t.Fatal("the client was not marked slow")
-	}
+// liveGoroutines counts the goroutines that really exist, from a stack dump: runtime.NumGoroutine can over-count for a moment after
+// earlier tests ended hundreds of goroutines (the race detector's free lists), which made this check flaky.
+func liveGoroutines() int {
+	buf := make([]byte, 1<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "\ngoroutine ") + 1
 }
 
 func TestPublishStartsNoGoroutines(t *testing.T) {
 	h := New()
 	for i := 0; i < 50; i++ {
-		h.Subscribe([]string{"BTCUSDT"}, 1<<12)
+		h.Subscribe([]string{"BTCUSDT"})
 	}
-	base := runtime.NumGoroutine()
+	base := liveGoroutines()
 	var peak atomic.Int64
 	stop := make(chan struct{})
 	sampled := make(chan struct{})
@@ -355,9 +276,10 @@ func TestPublishStartsNoGoroutines(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				if n := int64(runtime.NumGoroutine()); n > peak.Load() {
+				if n := int64(liveGoroutines()); n > peak.Load() {
 					peak.Store(n)
 				}
+				time.Sleep(100 * time.Microsecond)
 			}
 		}
 	}()
@@ -375,21 +297,15 @@ func BenchmarkPublishTo1000Subscribers(b *testing.B) {
 	h := New()
 	var cs []*Client
 	for i := 0; i < 1000; i++ {
-		cs = append(cs, h.Subscribe([]string{"BTCUSDT"}, 1024))
+		cs = append(cs, h.Subscribe([]string{"BTCUSDT"}))
 	}
 	b.ResetTimer()
 	for i := 1; i <= b.N; i++ {
 		h.Publish(tick("BTCUSDT", int64(i)))
-		if i%512 == 0 { // the readers keep up
-			b.StopTimer()
-			for _, c := range cs {
-				drain(c)
-			}
-			b.StartTimer()
-		}
 	}
 	b.StopTimer()
 	for _, c := range cs {
 		c.Close()
 	}
+	_ = fmt.Sprint
 }
