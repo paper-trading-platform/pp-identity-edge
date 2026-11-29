@@ -1,4 +1,5 @@
 using Gateway.Api.Features.Cors;
+using Gateway.Api.Features.Forwarding;
 using Gateway.Api.Features.Health;
 using Gateway.Api.Features.Routing;
 using Gateway.Api.Features.Security;
@@ -13,16 +14,31 @@ if (args.Length > 0 && args[0] == "healthcheck")
 
 var builder = WebApplication.CreateBuilder(args);
 
+// The proxies that may say who the client is (E12.5). A bad value stops the start; the message names the setting, never the value.
+if (!TrustedProxies.TryParse(builder.Configuration["Gateway:TrustedProxies"], out var trustedProxies, out var trustedError))
+{
+    Console.Error.WriteLine("error: " + trustedError);
+    return 2;
+}
+
 // The routes and the backends' addresses are configuration (appsettings.json, "ReverseProxy"); any of them can be set by an environment
 // variable such as ReverseProxy__Clusters__auth__Destinations__d1__Address.
 builder.Services.AddReverseProxy().LoadFromConfig(builder.Configuration.GetSection("ReverseProxy")).AddTransforms(context =>
+{
+    // the proxy's own X-Forwarded-* headers first; X-Forwarded-For is then replaced by the client address below (E12.5)
+    context.UseDefaultForwarders = false;
+    context.AddXForwarded(ForwardedTransformActions.Set);
     context.AddRequestTransform(transform =>
     {
+        var client = ClientAddress.Resolve(transform.HttpContext.Connection.RemoteIpAddress, transform.HttpContext.Request.Headers["X-Forwarded-For"], trustedProxies!);
+        transform.ProxyRequest.Headers.Remove("X-Forwarded-For"); // never the client's own value, never a chain
+        if (client is not null) transform.ProxyRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", client.ToString());
         // what a client says about identity or about the hop before the gateway is never passed on: the backends see the token and nothing else
         // (X-Forwarded-* are written by the proxy itself below, replacing any value the client sent)
         foreach (var name in transform.HttpContext.Request.Headers.Keys.Where(IsIdentityHeader).ToArray()) transform.ProxyRequest.Headers.Remove(name);
         return ValueTask.CompletedTask;
-    }));
+    });
+});
 builder.Services.AddHttpClient(BackendHealth.ClientName, client => client.Timeout = BackendHealth.Timeout);
 
 // CORS: one origin, the dashboard's (Cors:DashboardOrigin). A bad value stops the start; none means no origin is allowed.
