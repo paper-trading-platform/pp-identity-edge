@@ -30,23 +30,33 @@ public sealed class TrustedProxies
                 networks.Add(new IPNetwork(address, address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128));
                 continue;
             }
-            if (!ClientAddress.TryParseAddress(entry[..slash], out var baseAddress)
-                || !int.TryParse(entry[(slash + 1)..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var prefix)
-                || prefix > (baseAddress.AddressFamily == AddressFamily.InterNetwork ? 32 : 128))
-            {
-                return Refuse(out proxies, out error);
-            }
-            try
-            {
-                networks.Add(new IPNetwork(baseAddress, prefix));
-            }
-            catch (ArgumentException)
-            {
-                return Refuse(out proxies, out error); // host bits set, as in 10.0.0.1/8
-            }
+            if (!TryNetwork(entry[..slash], entry[(slash + 1)..], out var network)) return Refuse(out proxies, out error);
+            networks.Add(network);
         }
+        // a value that names nothing (`,`) is a typo that would silently trust nobody
+        if (networks.Count == 0 && !string.IsNullOrWhiteSpace(value)) return Refuse(out proxies, out error);
         proxies = new TrustedProxies(networks);
         error = null;
+        return true;
+    }
+
+    // `172.30.0.5/16` is the network that address belongs to (host bits cleared, as auth does, so one value serves both services). A network
+    // wider than a /8 (IPv4) or a /16 (IPv6) is "everybody", not a proxy: `0.0.0.0/0` would let any caller choose its own address.
+    private static bool TryNetwork(string addressText, string prefixText, out IPNetwork network)
+    {
+        network = default;
+        if (!ClientAddress.TryParseAddress(addressText, out var address)) return false;
+        if (!int.TryParse(prefixText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var prefix)) return false;
+        var bits = address.AddressFamily == AddressFamily.InterNetwork ? 32 : 128;
+        var narrowest = bits == 32 ? 8 : 16;
+        if (prefix > bits || prefix < narrowest) return false;
+        var bytes = address.GetAddressBytes();
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            var kept = Math.Clamp(prefix - (i * 8), 0, 8);
+            bytes[i] &= (byte)(0xFF << (8 - kept));
+        }
+        network = new IPNetwork(new IPAddress(bytes), prefix);
         return true;
     }
 

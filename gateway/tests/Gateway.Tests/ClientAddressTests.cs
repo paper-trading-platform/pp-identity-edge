@@ -45,6 +45,13 @@ public class ClientAddressTests
         Assert.Equal("10.0.0.2", Resolve("10.0.0.2", "10.0.0.0/8", header));
 
     [Fact]
+    public void A_huge_header_is_refused_before_it_is_taken_apart()
+    {
+        Assert.Equal("10.0.0.2", Resolve("10.0.0.2", "10.0.0.0/8", new string('1', 100_000) + ",1.1.1.1"));
+        Assert.Equal("10.0.0.2", Resolve("10.0.0.2", "10.0.0.0/8", string.Join(",", Enumerable.Repeat("1.1.1.1", 5000))));
+    }
+
+    [Fact]
     public void No_header_means_the_peer()
     {
         Assert.Equal("10.0.0.2", Resolve("10.0.0.2", "10.0.0.0/8"));
@@ -60,6 +67,26 @@ public class ClientAddressTests
     public void A_connection_without_an_address_is_never_trusted_and_has_no_client_address()
     {
         Assert.Null(ClientAddress.Resolve(null, ["6.6.6.6"], Trust("10.0.0.0/8")));
+    }
+
+    [Theory]
+    [InlineData("0.0.0.0/0")] // everybody is not a proxy
+    [InlineData("::/0")]
+    [InlineData("10.0.0.0/7")] // wider than a /8
+    [InlineData("fd00::/15")] // wider than a /16
+    [InlineData(",")] // names nothing: a typo that would silently trust nobody
+    [InlineData(" , ,")]
+    [InlineData("0x7f.0.0.1")] // not four plain decimal parts
+    [InlineData("10.0.0.1/ 8")]
+    public void A_list_that_trusts_everybody_or_nobody_by_mistake_is_refused(string value) =>
+        Assert.False(TrustedProxies.TryParse(value, out _, out _));
+
+    [Fact]
+    public void Host_bits_are_cleared_like_auth_does_so_one_value_serves_both_services()
+    {
+        Assert.Equal("198.51.100.7", Resolve("10.9.9.9", "10.0.0.1/8", "198.51.100.7")); // 10.9.9.9 is in 10.0.0.0/8
+        Assert.Equal("10.9.9.9", Resolve("10.9.9.9", "172.30.0.5/16", "198.51.100.7")); // not in 172.30.0.0/16: the peer
+        Assert.Equal("198.51.100.7", Resolve("fd00::5", "fd00::1/16", "198.51.100.7"));
     }
 
     [Theory]
@@ -159,13 +186,65 @@ public class ClientAddressGatewayTests
     }
 
     [Fact]
-    public async Task A_bad_setting_stops_the_start_and_does_not_quote_the_value()
+    public async Task The_other_forwarded_headers_are_the_gateways_not_the_clients()
     {
-        var ex = await Assert.ThrowsAnyAsync<Exception>(async () =>
+        await using var env = await GatewayEnv.CreateAsync(settings: new Dictionary<string, string?>(Trusting), withDefaultToken: false);
+        await env.Factory.Server.SendAsync(c =>
         {
-            await using var env = await GatewayEnv.CreateAsync(settings: new Dictionary<string, string?> { ["Gateway:TrustedProxies"] = "secret-looking-value" }, withDefaultToken: false);
-            _ = env.Client; // the host is built when the first client is made
+            c.Request.Method = "POST";
+            c.Request.Path = "/api/auth/login";
+            c.Request.ContentType = "application/json";
+            c.Request.Body = new MemoryStream("{}"u8.ToArray());
+            c.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.2");
+            c.Request.Headers["X-Forwarded-Host"] = "evil.example";
+            c.Request.Headers["X-Forwarded-Proto"] = "gopher";
+            c.Request.Headers["X-Forwarded-Prefix"] = "/evil";
         });
-        Assert.DoesNotContain("secret-looking-value", ex.ToString());
+        var seen = env.Backends["auth"]!.Requests.Last();
+        string Value(string name) => seen.Headers.FirstOrDefault(h => h.Key.Equals(name, StringComparison.OrdinalIgnoreCase)).Value ?? "";
+        Assert.DoesNotContain("evil", Value("X-Forwarded-Host"));
+        Assert.NotEqual("gopher", Value("X-Forwarded-Proto"));
+        Assert.DoesNotContain("evil", Value("X-Forwarded-Prefix"));
+    }
+
+    [Fact]
+    public async Task Several_header_lines_from_a_trusted_proxy_arrive_as_one_address()
+    {
+        await using var env = await GatewayEnv.CreateAsync(settings: new Dictionary<string, string?>(Trusting), withDefaultToken: false);
+        var (_, lines) = await SendAsync(env, "10.0.0.2", "6.6.6.6", "198.51.100.7");
+        Assert.Equal(["198.51.100.7"], lines);
+    }
+
+    [Fact]
+    public async Task A_connection_without_an_address_is_forwarded_without_one()
+    {
+        await using var env = await GatewayEnv.CreateAsync(settings: new Dictionary<string, string?>(Trusting), withDefaultToken: false);
+        await env.Factory.Server.SendAsync(c =>
+        {
+            c.Request.Method = "POST";
+            c.Request.Path = "/api/auth/login";
+            c.Request.ContentType = "application/json";
+            c.Request.Body = new MemoryStream("{}"u8.ToArray());
+            c.Connection.RemoteIpAddress = null;
+            c.Request.Headers["X-Forwarded-For"] = "6.6.6.6";
+        });
+        var seen = env.Backends["auth"]!.Requests.Last();
+        Assert.DoesNotContain(seen.Headers, h => h.Key.Equals("X-Forwarded-For", StringComparison.OrdinalIgnoreCase) && h.Value.Contains("6.6.6.6"));
+    }
+
+    [Fact]
+    public async Task A_bad_setting_stops_the_start_with_exit_code_2_and_a_message_that_names_the_setting_but_not_the_value()
+    {
+        // the real program, started as a process: it must refuse before it builds the host
+        var dll = Path.Combine(AppContext.BaseDirectory, "Gateway.Api.dll");
+        Assert.True(File.Exists(dll), "Gateway.Api.dll is next to the tests");
+        var info = new System.Diagnostics.ProcessStartInfo("dotnet", $"\"{dll}\"") { RedirectStandardError = true, RedirectStandardOutput = true };
+        info.Environment["Gateway__TrustedProxies"] = "secret-looking-value";
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var errors = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(2, process.ExitCode);
+        Assert.Contains("Gateway:TrustedProxies", errors);
+        Assert.DoesNotContain("secret-looking-value", errors);
     }
 }

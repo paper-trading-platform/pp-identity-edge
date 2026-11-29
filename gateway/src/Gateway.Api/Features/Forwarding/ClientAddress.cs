@@ -18,6 +18,10 @@ public static class ClientAddress
         if (peer is null) return null;
         peer = Normalise(peer);
         if (!trusted.Contains(peer)) return peer;
+        // a header that cannot be a list of at most 20 addresses is refused before it is taken apart
+        var total = 0;
+        foreach (var line in headerLines) total += line.Length;
+        if (total > MaxEntries * 46) return peer;
         var entries = new List<IPAddress>();
         foreach (var line in headerLines)
         {
@@ -45,7 +49,7 @@ public static class ClientAddress
         address = IPAddress.None;
         if (text.Length == 0 || text.Length > 45 || text.Any(c => c is '[' or ']' or '%' or ' ')) return false;
         var v6 = text.Contains(':');
-        if (!v6 && text.Count(c => c == '.') != 3) return false;
+        if (!v6 && (text.Count(c => c == '.') != 3 || !text.All(c => c is '.' or (>= '0' and <= '9')))) return false; // four plain decimal parts
         if (!IPAddress.TryParse(text, out var parsed)) return false;
         address = Normalise(parsed);
         return true;
