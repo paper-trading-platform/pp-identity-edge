@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +23,18 @@ type Config struct {
 	ValkeyPassword string
 	// AllowedOrigin is the one origin that may open a stream (STREAM_ALLOWED_ORIGIN): the dashboard's.
 	AllowedOrigin string
+	// OrderTopic is the topic of order events (KAFKA_TOPIC_ORDER_EVENTS, default order-events).
+	OrderTopic string
+	// OrderBuffer is how many order events one connection may have pending before it is ended (ORDER_EVENTS_BUFFER, default 256).
+	OrderBuffer int
 }
+
+// MaxOrderBuffer bounds ORDER_EVENTS_BUFFER: every connection may hold that many pending events.
+const MaxOrderBuffer = 10000 // 10000 events of at most 64 KiB: a bound on what one stalled connection can hold
+
+var topicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
+
+func validTopic(s string) bool { return topicName.MatchString(s) && s != "." && s != ".." }
 
 // Load reads and checks the environment.
 func Load(getenv func(string) string) (Config, error) {
@@ -39,7 +52,22 @@ func Load(getenv func(string) string) (Config, error) {
 			c.KafkaBrokers = append(c.KafkaBrokers, b)
 		}
 	}
+	c.OrderTopic = strings.TrimSpace(getenv("KAFKA_TOPIC_ORDER_EVENTS"))
+	if c.OrderTopic == "" {
+		c.OrderTopic = "order-events"
+	}
+	c.OrderBuffer = 256
 	var errs []error
+	if !validTopic(c.OrderTopic) {
+		errs = append(errs, errors.New("KAFKA_TOPIC_ORDER_EVENTS must be a Kafka topic name (letters, digits, . _ -)"))
+	}
+	if v := strings.TrimSpace(getenv("ORDER_EVENTS_BUFFER")); v != "" {
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > MaxOrderBuffer {
+			errs = append(errs, fmt.Errorf("ORDER_EVENTS_BUFFER must be a whole number from 1 to %d", MaxOrderBuffer))
+		} else {
+			c.OrderBuffer = n
+		}
+	}
 	if len(c.KafkaBrokers) == 0 {
 		errs = append(errs, errors.New("KAFKA_BROKERS is not set (host:port of the Kafka brokers, comma-separated)"))
 	}

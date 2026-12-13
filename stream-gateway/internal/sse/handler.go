@@ -17,6 +17,7 @@ import (
 
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/orders"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/problem"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/ticket"
@@ -58,6 +59,28 @@ func (p hubPrices) NoteSlow()                               { p.h.NoteSlow() }
 // FromHub makes the Prices of a hub.
 func FromHub(h *hub.Hub) Prices { return hubPrices{h} }
 
+// Orders is where a connection registers for its owner's order events (the router, in the service; a fake in tests).
+type Orders interface {
+	// Register is called before the first byte of a stream is written; the connection closes the subscription when it ends.
+	Register(userID string) OrderSubscription
+}
+
+// OrderSubscription is one connection's FIFO of order events. Notify wakes the connection's loop when events are pending (it keeps
+// waking while any remain), Next takes the oldest, and Overflowed says the buffer filled up and the connection must be ended.
+type OrderSubscription interface {
+	Notify() <-chan struct{}
+	Next() (orders.Event, bool)
+	Overflowed() bool
+	Close()
+}
+
+type routerOrders struct{ r *orders.Router }
+
+func (o routerOrders) Register(userID string) OrderSubscription { return o.r.Register(userID) }
+
+// FromRouter makes the Orders of a router.
+func FromRouter(r *orders.Router) Orders { return routerOrders{r} }
+
 // Options are the handler's dependencies and settings.
 type Options struct {
 	// AllowedOrigin is the one origin that may open a stream, compared as a whole string.
@@ -69,6 +92,8 @@ type Options struct {
 	Limits *limits.Registry
 	// Prices routes prices to the connection (E5.3). Nil means the stream carries heartbeats only.
 	Prices Prices
+	// Orders delivers the owner's order events (E5.6). Nil means the stream carries no order events.
+	Orders Orders
 	// FlushInterval is how often the newest prices are sent (PriceFlushInterval when zero).
 	FlushInterval time.Duration
 	// WriteTimeout bounds every write; a client that does not take data within it is dropped (DefaultWriteTimeout when zero).
@@ -87,6 +112,7 @@ type Handler struct {
 	log           *slog.Logger
 	limits        *limits.Registry
 	prices        Prices
+	orders        Orders
 	flushEvery    time.Duration
 	writeTimeout  time.Duration
 	onOpen        func(userID string, symbols []string)
@@ -98,7 +124,7 @@ type Handler struct {
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, flushEvery: o.FlushInterval, writeTimeout: o.WriteTimeout, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, orders: o.Orders, flushEvery: o.FlushInterval, writeTimeout: o.WriteTimeout, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -244,6 +270,16 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 	end, stopEnd := h.clk.After(h.maxSession)
 	defer stopEnd()
 
+	// order events: registered before the first byte is written, so that nothing the client does once it sees the stream open (and
+	// nothing published meanwhile) can be missed; and closed by the defer that ends this connection, whatever ends it
+	var orderSub OrderSubscription
+	var orderWake <-chan struct{} // nil without orders: blocks for ever in the select
+	if h.orders != nil {
+		orderSub = h.orders.Register(c.userID)
+		defer orderSub.Close()
+		orderWake = orderSub.Notify()
+	}
+
 	hd := w.Header()
 	hd.Set("Content-Type", "text/event-stream")
 	hd.Set("Cache-Control", "no-store")
@@ -291,6 +327,22 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 				dropped(err)
 				return
 			}
+		case <-orderWake:
+			// one event per turn of the loop, so that heartbeats and prices are never starved by a backlog
+			if orderSub.Overflowed() {
+				if h.prices != nil {
+					h.prices.NoteSlow()
+				}
+				log.Info("dropped", "outcome", "order-overflow")
+				_ = h.writeEvent(w, rc, "stream-error", `{"code":"slow-consumer","message":"Order events backed up. Reconnect and reload your orders."}`)
+				return
+			}
+			if ev, ok := orderSub.Next(); ok {
+				if err := h.writeOrder(w, rc, ev); err != nil {
+					dropped(err)
+					return
+				}
+			}
 		case <-flush:
 			for _, t := range sub.Take() {
 				if err := h.writeEvent(w, rc, "price", priceJSON(t)); err != nil {
@@ -321,8 +373,18 @@ func priceJSON(t hub.Tick) string {
 
 // writeEvent writes one event and flushes it. An error means the client is gone.
 func (h *Handler) writeEvent(w http.ResponseWriter, rc *http.ResponseController, name, data string) error {
+	return h.writeFrame(w, rc, fmt.Sprintf("event: %s\ndata: %s\n\n", name, data))
+}
+
+// writeOrder writes one `order` event: the id is the sequence (for Last-Event-ID, E16.2), and the payload is the producer's own bytes
+// (the type is one of four fixed names, so it needs no escaping, and the payload holds no line break: orders.Decode took them out).
+func (h *Handler) writeOrder(w http.ResponseWriter, rc *http.ResponseController, ev orders.Event) error {
+	return h.writeFrame(w, rc, fmt.Sprintf("event: order\nid: %d\ndata: {\"sequence\":%d,\"type\":\"%s\",\"payload\":%s}\n\n", ev.Sequence, ev.Sequence, ev.Type, ev.Payload))
+}
+
+func (h *Handler) writeFrame(w http.ResponseWriter, rc *http.ResponseController, frame string) error {
 	_ = rc.SetWriteDeadline(time.Now().Add(h.writeTimeout)) // a writer without deadlines (a test recorder) answers ErrNotSupported: ignored
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+	if _, err := fmt.Fprint(w, frame); err != nil {
 		return err
 	}
 	return rc.Flush()

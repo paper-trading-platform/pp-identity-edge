@@ -9,7 +9,7 @@ test:
 
 # Against a real Valkey (VALKEY_ADDR) and a real Kafka (KAFKA_BROKERS), or throwaway containers started with the Docker CLI when they are not set (Docker must be running).
 test-integration:
-	go test -tags integration -count=1 -timeout 15m ./internal/ticket/ ./internal/feed/
+	go test -tags integration -count=1 -timeout 15m ./internal/ticket/ ./internal/feed/ ./internal/orders/
 
 build:
 	go build -o bin/stream-gateway ./cmd/stream-gateway

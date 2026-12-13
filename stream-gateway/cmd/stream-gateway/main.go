@@ -18,6 +18,7 @@ import (
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/feed"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/orders"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/config"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/sse"
@@ -57,20 +58,35 @@ func run(args []string, getenv func(string) string) int {
 		_ = ticks.Run(ctx)
 	}()
 
+	// the router maps each user to that user's open connections; the order consumer reads the order-events topic into it
+	router := orders.NewRouter(cfg.OrderBuffer)
+	defer router.Close()
+	orderFeed, err := orders.NewConsumer(cfg.KafkaBrokers, cfg.OrderTopic, router, log)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: the Kafka client could not be created (check KAFKA_BROKERS)")
+		return 2
+	}
+	ordersDone := make(chan struct{})
+	go func() {
+		defer close(ordersDone)
+		_ = orderFeed.Run(ctx)
+	}()
+
 	mux := http.NewServeMux()
 	stream := sse.New(sse.Options{
 		AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log,
-		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices),
+		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices), Orders: sse.FromRouter(router),
 	})
 	mux.Handle("/stream", stream)
 	// /healthz: the process is up (what the container's health check and a liveness probe ask: an outage of Kafka is not cured by a restart)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	// /readyz: the prices are flowing. 503 when the broker has given no sign of life for two minutes; the body says what the feed has seen.
+	// /readyz: the prices and the order events are flowing. 503 when either consumer has had no sign of life from the broker for two
+	// minutes; the body says what they have seen: counts and times, never an event, an id or a payload.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		state := ticks.State()
+		state := readiness{State: ticks.State(), Orders: newOrderState(orderFeed, router)}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		if !state.Healthy {
+		if !state.Healthy || !state.Orders.Healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(state)
@@ -106,13 +122,35 @@ func run(args []string, getenv func(string) string) int {
 		}
 		code = 1
 	}
-	select { // the feed stops with the context; do not wait for ever for it
-	case <-feedDone:
-	case <-time.After(5 * time.Second):
-		log.Error("the feed did not stop in time")
-		code = 1
+	for name, done := range map[string]chan struct{}{"feed": feedDone, "order consumer": ordersDone} {
+		select { // the consumers stop with the context; do not wait for ever for them
+		case <-done:
+		case <-time.After(5 * time.Second):
+			log.Error("a consumer did not stop in time", "consumer", name)
+			code = 1
+		}
 	}
 	return code
+}
+
+// readiness is the body of /readyz: the tick feed's state as before, and the order channel's under "orders".
+type readiness struct {
+	feed.State
+	Orders orderState `json:"orders"`
+}
+
+// orderState is the order consumer's state and the router's counters.
+type orderState struct {
+	orders.State
+	Connections  int   `json:"connections"`  // connections registered for order events now
+	Routed       int64 `json:"routed"`       // events put into a connection's buffer
+	Deduplicated int64 `json:"deduplicated"` // redelivered events not sent again to a connection
+	Overflows    int64 `json:"overflows"`    // connections ended because their order buffer was full
+}
+
+func newOrderState(c *orders.Consumer, r *orders.Router) orderState {
+	st := r.Stats()
+	return orderState{State: c.State(), Connections: st.Connections, Routed: st.Routed, Deduplicated: st.Deduplicated, Overflows: st.Overflows}
 }
 
 // healthcheck asks this process's own /healthz and answers with the exit code (the image's HEALTHCHECK). It prints nothing.
