@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -27,6 +28,9 @@ type Config struct {
 	OrderTopic string
 	// OrderBuffer is how many order events one connection may have pending before it is ended (ORDER_EVENTS_BUFFER, default 256).
 	OrderBuffer int
+	// MetricsAddr is where the internal Prometheus /metrics listens (METRICS_LISTEN_ADDR, default 127.0.0.1:9103). It is never the
+	// browser-facing address (E13.2a D1, D2).
+	MetricsAddr string
 }
 
 // MaxOrderBuffer bounds ORDER_EVENTS_BUFFER: every connection may hold that many pending events.
@@ -68,6 +72,12 @@ func Load(getenv func(string) string) (Config, error) {
 			c.OrderBuffer = n
 		}
 	}
+	c.MetricsAddr = strings.TrimSpace(getenv("METRICS_LISTEN_ADDR"))
+	if c.MetricsAddr == "" {
+		c.MetricsAddr = "127.0.0.1:9103"
+	} else if !validListenAddr(c.MetricsAddr) {
+		errs = append(errs, errors.New("METRICS_LISTEN_ADDR must be host:port such as 127.0.0.1:9103 (a port from 1 to 65535)"))
+	}
 	if len(c.KafkaBrokers) == 0 {
 		errs = append(errs, errors.New("KAFKA_BROKERS is not set (host:port of the Kafka brokers, comma-separated)"))
 	}
@@ -83,6 +93,21 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("configuration: %w", err)
 	}
 	return c, nil
+}
+
+// validListenAddr accepts host:port with a decimal port from 1 to 65535 (the host may be empty or an address).
+func validListenAddr(s string) bool {
+	_, port, err := net.SplitHostPort(s)
+	if err != nil || port == "" || len(port) > 5 {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 // ValidOrigin accepts exactly `scheme://host[:port]` for http and https: no path, query, fragment, user info, wildcard or list.

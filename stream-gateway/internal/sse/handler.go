@@ -15,8 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/metrics"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/orders"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/problem"
@@ -94,6 +97,8 @@ type Options struct {
 	Prices Prices
 	// Orders delivers the owner's order events (E5.6). Nil means the stream carries no order events.
 	Orders Orders
+	// Metrics counts the connections, refusals, events sent and slow-consumer ends (E13.2a). Nil means nobody scrapes them.
+	Metrics *metrics.Metrics
 	// FlushInterval is how often the newest prices are sent (PriceFlushInterval when zero).
 	FlushInterval time.Duration
 	// WriteTimeout bounds every write; a client that does not take data within it is dropped (DefaultWriteTimeout when zero).
@@ -118,13 +123,21 @@ type Handler struct {
 	onOpen        func(userID string, symbols []string)
 	heartbeat     time.Duration
 	maxSession    time.Duration
+	m             *metrics.Metrics
+	sentPrice     prometheus.Counter // the two hot counters, resolved once (no label lookup per event)
+	sentOrder     prometheus.Counter
 	done          chan struct{}
 	closeOnce     sync.Once
 }
 
 // New makes the handler.
 func New(o Options) *Handler {
-	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, orders: o.Orders, flushEvery: o.FlushInterval, writeTimeout: o.WriteTimeout, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, done: make(chan struct{})}
+	h := &Handler{allowedOrigin: o.AllowedOrigin, tickets: o.Tickets, clk: o.Clock, log: o.Log, limits: o.Limits, prices: o.Prices, orders: o.Orders, flushEvery: o.FlushInterval, writeTimeout: o.WriteTimeout, onOpen: o.OnOpen, heartbeat: o.Heartbeat, maxSession: o.MaxSession, m: o.Metrics, done: make(chan struct{})}
+	if h.m == nil {
+		h.m = metrics.Discard()
+	}
+	h.sentPrice = h.m.EventsSent.WithLabelValues("price")
+	h.sentOrder = h.m.EventsSent.WithLabelValues("order")
 	if h.clk == nil {
 		h.clk = clock.Real{}
 	}
@@ -184,6 +197,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.originAllowed(r) {
 		log.Info("refused", "outcome", "forbidden-origin")
+		h.m.Rejected.WithLabelValues("origin").Inc()
 		problem.Write(w, problem.ForbiddenOrigin)
 		return
 	}
@@ -199,10 +213,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errTicket):
 		log.Info("refused", "outcome", "ticket-invalid")
+		h.m.Rejected.WithLabelValues("ticket").Inc()
 		problem.Write(w, problem.TicketInvalid)
 		return
 	case err != nil:
 		log.Info("refused", "outcome", "validation")
+		h.m.Rejected.WithLabelValues("validation").Inc()
 		problem.Write(w, problem.Validation)
 		return
 	}
@@ -210,12 +226,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(p.Symbols) > limits.MaxSymbols {
 		// before the ticket is taken: the user keeps their ticket and can try again with fewer symbols
 		log.Info("refused", "outcome", "too-many-symbols")
+		h.m.Rejected.WithLabelValues("symbols").Inc()
 		problem.Write(w, problem.TooManySymbols)
 		return
 	}
 
 	if !canFlush(w) {
 		log.Error("refused", "outcome", "no-flush") // before the ticket is taken
+		h.m.Rejected.WithLabelValues("internal").Inc()
 		problem.Write(w, problem.Internal)
 		return
 	}
@@ -226,10 +244,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ticket.ErrNotFound):
 		log.Info("refused", "outcome", "ticket-invalid")
+		h.m.Rejected.WithLabelValues("ticket").Inc()
 		problem.Write(w, problem.TicketInvalid)
 		return
 	case err != nil:
 		log.Error("refused", "outcome", "store-error") // fail closed: no ticket, no stream
+		h.m.Rejected.WithLabelValues("store").Inc()
 		problem.Write(w, problem.Internal)
 		return
 	}
@@ -238,6 +258,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		release, ok := h.limits.Acquire(userID)
 		if !ok {
 			log.Info("refused", "outcome", "too-many-connections")
+			h.m.Rejected.WithLabelValues("limit").Inc()
 			w.Header().Set("Retry-After", "5")
 			problem.Write(w, problem.TooManyConnections)
 			return
@@ -279,6 +300,10 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 		defer orderSub.Close()
 		orderWake = orderSub.Notify()
 	}
+	// the connection counts: the gauge goes back down in this defer, whatever ends the stream (E13.2a)
+	h.m.Connections.Inc()
+	h.m.ConnectionsOpened.Inc()
+	defer h.m.Connections.Dec()
 
 	hd := w.Header()
 	hd.Set("Content-Type", "text/event-stream")
@@ -309,11 +334,12 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 		defer sub.Close()
 	}
 	// a write that failed on its deadline means the client stopped reading: count it, log the outcome, and end only this connection
-	dropped := func(err error) {
+	dropped := func(channel string, err error) {
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			if h.prices != nil {
 				h.prices.NoteSlow()
 			}
+			h.m.SlowDisconnects.WithLabelValues(channel).Inc()
 			log.Info("dropped", "outcome", "slow-consumer")
 		}
 	}
@@ -324,7 +350,7 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 			return
 		case <-beats:
 			if err := h.writeEvent(w, rc, "heartbeat", fmt.Sprintf(`{"serverTime":%q}`, h.clk.Now().UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
-				dropped(err)
+				dropped("price", err) // a heartbeat counts on the price channel, where the hub's own slow count is
 				return
 			}
 		case <-orderWake:
@@ -333,22 +359,25 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request, log *slog.Logge
 				if h.prices != nil {
 					h.prices.NoteSlow()
 				}
+				h.m.SlowDisconnects.WithLabelValues("order").Inc()
 				log.Info("dropped", "outcome", "order-overflow")
 				_ = h.writeEvent(w, rc, "stream-error", `{"code":"slow-consumer","message":"Order events backed up. Reconnect and reload your orders."}`)
 				return
 			}
 			if ev, ok := orderSub.Next(); ok {
 				if err := h.writeOrder(w, rc, ev); err != nil {
-					dropped(err)
+					dropped("order", err)
 					return
 				}
+				h.sentOrder.Inc()
 			}
 		case <-flush:
 			for _, t := range sub.Take() {
 				if err := h.writeEvent(w, rc, "price", priceJSON(t)); err != nil {
-					dropped(err)
+					dropped("price", err)
 					return
 				}
+				h.sentPrice.Inc()
 			}
 		case <-h.done:
 			_ = h.writeEvent(w, rc, "stream-error", `{"code":"session-expired","message":"The server is restarting. Get a new ticket and reconnect."}`)

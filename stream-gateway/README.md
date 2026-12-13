@@ -59,6 +59,25 @@ data: {"sequence":52212,"type":"OrderFilled","payload":{...exactly the producer'
 - **Guarantees.** To an open connection: every event of its user published after the connection opened and after the consumer caught up, in order, at most once, unless the connection is ended by overflow. **Not** across reconnects (`Last-Event-ID` resume is E16.2) and not for events published while the gateway was down (the REST re-fetch after a reconnect covers them).
 - **Health and counters.** `/readyz` has an `orders` object: `healthy` (false after two minutes without a sign of life from the broker; while fetches of `order-events` fail, for example a missing topic or an ACL, a good ping does not count), `events` (accepted records), `skipped`, `lastEventAt`, `connections` (registered now), `routed` (events put into a connection's buffer), `deduplicated`, `overflows`. Counts and times only.
 
+## Metrics (E13.2a)
+`GET /metrics` (Prometheus text format, its own registry) is served on a **separate, internal** listener, `METRICS_LISTEN_ADDR` (default `127.0.0.1:9103`). It starts and stops with the stream listener. The browser-facing listener (`STREAM_ADDR`) does **not** serve `/metrics`: it is 404 there, so a browser can never read the counters. `/healthz` and `/readyz` are unchanged.
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `streamgw_connections` | gauge | – | SSE connections open now |
+| `streamgw_connections_opened_total` | counter | – | connections accepted (after the ticket check) |
+| `streamgw_connections_rejected_total` | counter | `reason`: `origin`, `ticket`, `limit`, `symbols`, `validation`, `store`, `internal` | connections refused before streaming |
+| `streamgw_events_sent_total` | counter | `event`: `price`, `order` | events written to a client |
+| `streamgw_slow_consumer_disconnects_total` | counter | `channel`: `price`, `order` | connections ended because the client fell behind (a write missed its deadline, or an order buffer filled up) |
+| `streamgw_order_events_consumed_total` | counter | – | order records accepted (read from the order consumer at scrape) |
+| `streamgw_order_events_skipped_total` | counter | – | order records skipped as bad (read at scrape) |
+| `streamgw_order_events_deduplicated_total` | counter | – | redelivered order events not sent again (read from the router at scrape) |
+| `streamgw_ticks_consumed_total` | counter | – | ticks read from the feed (read at scrape) |
+
+- **Labels are fixed sets only.** No user id, ticket, symbol or payload value is ever a label or a log field (cardinality and privacy).
+- `reason` says why the request was refused: `origin` (a wrong or missing `Origin`), `ticket` (malformed, unknown, used or expired), `limit` (the 4th connection of a user), `symbols` (more than 20), `validation` (other bad parameters), `store` (the ticket store could not answer), `internal` (the writer cannot flush).
+- A write that misses its deadline is counted on the channel of the write that failed; a heartbeat counts on `price`, where the hub's own slow count is.
+
 ## Settings (environment)
 | Name | Meaning |
 |---|---|
@@ -68,6 +87,7 @@ data: {"sequence":52212,"type":"OrderFilled","payload":{...exactly the producer'
 | `STREAM_ADDR` | where to listen, default `:8090` |
 | `KAFKA_TOPIC_ORDER_EVENTS` | the order events topic, default `order-events` (optional) |
 | `ORDER_EVENTS_BUFFER` | pending order events one connection may hold before it is ended, 1 to 10000, default `256` (optional) |
+| `METRICS_LISTEN_ADDR` | where the internal `/metrics` listens, `host:port`, default `127.0.0.1:9103` (optional; never the browser-facing address) |
 
 A bad or missing value stops the start; the message names the variable and never its value.
 

@@ -13,7 +13,7 @@ Thousands of clients get fresh prices at most 4 times a second per symbol. One s
 - **Order events are different (E5.6).** They are never conflated or dropped, are routed to the owner's connections only, and carry a rising sequence id (later used for `Last-Event-ID` resume, E16.2).
 
 ## Planned layout
-`cmd/stream-gateway`, then `internal/{sse, ticket, hub, conflate, orders, limits, platform}`.
+`cmd/stream-gateway`, then `internal/{sse, ticket, hub, conflate, orders, limits, metrics, platform}`.
 
 ## Work packages
 | WP | Title | Needs |
@@ -25,6 +25,7 @@ Thousands of clients get fresh prices at most 4 times a second per symbol. One s
 | E5.6 | Order event channel | E5.1, E6.6 |
 | E9.6 | Anomaly push (Extended) | E5.3, E9.3 |
 | E16.2 | Resume after reconnect (Extended) | E5.6 |
+| E13.2a | Prometheus metrics on an internal listener | E5.6 |
 
 Details: [build roadmap, E5](../../docs/roadmap/build-roadmap.md#e5-stream-gateway).
 

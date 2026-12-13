@@ -1,5 +1,5 @@
 // Command stream-gateway fans out live prices and order events to browsers over server-sent events. This file only wires things
-// together: settings, dependencies, the HTTP server and the shutdown.
+// together: settings, dependencies, the HTTP servers and the shutdown.
 package main
 
 import (
@@ -15,9 +15,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/feed"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/hub"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/limits"
+	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/metrics"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/orders"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/clock"
 	"github.com/paper-trading-platform/pp-identity-edge/stream-gateway/internal/platform/config"
@@ -72,25 +75,22 @@ func run(args []string, getenv func(string) string) int {
 		_ = orderFeed.Run(ctx)
 	}()
 
-	mux := http.NewServeMux()
+	// the Prometheus counts (E13.2a): the gateway's own are incremented where the events happen; the feed's, the order consumer's and the
+	// router's are read at scrape time, so they are not counted twice
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg, metrics.Sources{
+		Ticks:               ticks.Ticks,
+		OrderEventsConsumed: func() int64 { return orderFeed.State().Events },
+		OrderEventsSkipped:  func() int64 { return orderFeed.State().Skipped },
+		OrderDeduplicated:   func() int64 { return router.Stats().Deduplicated },
+	})
+
 	stream := sse.New(sse.Options{
 		AllowedOrigin: cfg.AllowedOrigin, Tickets: store, Clock: clock.Real{}, Log: log,
 		Limits: limits.NewRegistry(limits.MaxConnectionsPerUser), Prices: sse.FromHub(prices), Orders: sse.FromRouter(router),
+		Metrics: m,
 	})
-	mux.Handle("/stream", stream)
-	// /healthz: the process is up (what the container's health check and a liveness probe ask: an outage of Kafka is not cured by a restart)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	// /readyz: the prices and the order events are flowing. 503 when either consumer has had no sign of life from the broker for two
-	// minutes; the body says what they have seen: counts and times, never an event, an id or a payload.
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		state := readiness{State: ticks.State(), Orders: newOrderState(orderFeed, router)}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		if !state.Healthy || !state.Orders.Healthy {
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
-		_ = json.NewEncoder(w).Encode(state)
-	})
+	mux := publicMux(stream, readinessHandler(ticks, orderFeed, router))
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -100,9 +100,13 @@ func run(args []string, getenv func(string) string) int {
 		IdleTimeout:       60 * time.Second, // a keep-alive connection that does nothing does not stay for ever (there is no WriteTimeout: streams are long)
 	}
 	srv.RegisterOnShutdown(stream.Close) // a restart ends the streams with an event instead of cutting them off
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
+	// the metrics listener is internal (METRICS_LISTEN_ADDR, default 127.0.0.1:9103): it serves GET /metrics and nothing else
+	msrv := &http.Server{Addr: cfg.MetricsAddr, Handler: metrics.Handler(reg), ReadHeaderTimeout: 5 * time.Second}
+	errc := make(chan error, 2)
+	go func() { errc <- fmt.Errorf("stream listener: %w", srv.ListenAndServe()) }()
+	go func() { errc <- fmt.Errorf("metrics listener: %w", msrv.ListenAndServe()) }()
 	log.Info("stream gateway listening", "addr", cfg.Addr)
+	log.Info("metrics listening", "addr", cfg.MetricsAddr)
 
 	code := 0
 	select {
@@ -122,6 +126,13 @@ func run(args []string, getenv func(string) string) int {
 		}
 		code = 1
 	}
+	// the metrics listener stops last, with its own short timer: the stream shutdown may have used all of the first
+	mshutdown, mcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer mcancel()
+	if err := msrv.Shutdown(mshutdown); err != nil {
+		log.Error("metrics shutdown", "error", err)
+		code = 1
+	}
 	for name, done := range map[string]chan struct{}{"feed": feedDone, "order consumer": ordersDone} {
 		select { // the consumers stop with the context; do not wait for ever for them
 		case <-done:
@@ -131,6 +142,31 @@ func run(args []string, getenv func(string) string) int {
 		}
 	}
 	return code
+}
+
+// publicMux is the browser-facing listener (STREAM_ADDR): the stream and the two probes. It never serves /metrics: that is on the
+// internal METRICS_LISTEN_ADDR (E13.2a, D1).
+func publicMux(stream, ready http.Handler) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/stream", stream)
+	// /healthz: the process is up (what the container's health check and a liveness probe ask: an outage of Kafka is not cured by a restart)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.Handle("GET /readyz", ready)
+	return mux
+}
+
+// readinessHandler is /readyz: the prices and the order events are flowing. 503 when either consumer has had no sign of life from the
+// broker for two minutes; the body says what they have seen: counts and times, never an event, an id or a payload.
+func readinessHandler(ticks *feed.Feed, orderFeed *orders.Consumer, router *orders.Router) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		state := readiness{State: ticks.State(), Orders: newOrderState(orderFeed, router)}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if !state.Healthy || !state.Orders.Healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(state)
+	})
 }
 
 // readiness is the body of /readyz: the tick feed's state as before, and the order channel's under "orders".

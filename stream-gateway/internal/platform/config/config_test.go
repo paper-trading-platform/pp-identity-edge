@@ -103,3 +103,47 @@ func TestABadOrderChannelSettingStopsTheStartAndNamesOnlyTheVariable(t *testing.
 		})
 	}
 }
+
+func TestTheMetricsListenerHasALoopbackDefault(t *testing.T) {
+	c, err := Load(env(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MetricsAddr != "127.0.0.1:9103" {
+		t.Fatalf("metrics address %q", c.MetricsAddr)
+	}
+}
+
+func TestTheMetricsListenerSettingCanBeChanged(t *testing.T) {
+	e := baseEnv()
+	e["METRICS_LISTEN_ADDR"] = " 0.0.0.0:9203 "
+	c, err := Load(env(e))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MetricsAddr != "0.0.0.0:9203" {
+		t.Fatalf("metrics address %q", c.MetricsAddr)
+	}
+}
+
+func TestABadMetricsListenerStopsTheStartAndNamesOnlyTheVariable(t *testing.T) {
+	for name, v := range map[string]string{
+		"no port":        "127.0.0.1",
+		"text port":      "127.0.0.1:metrics-secretpass",
+		"port too big":   "127.0.0.1:70000",
+		"port zero":      "127.0.0.1:0",
+		"not an address": "secretpass",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := baseEnv()
+			e["METRICS_LISTEN_ADDR"] = v
+			_, err := Load(env(e))
+			if err == nil || !strings.Contains(err.Error(), "METRICS_LISTEN_ADDR") {
+				t.Fatalf("Load = %v, want an error naming METRICS_LISTEN_ADDR", err)
+			}
+			if strings.Contains(err.Error(), "secretpass") {
+				t.Fatalf("the error quotes a value: %v", err)
+			}
+		})
+	}
+}
