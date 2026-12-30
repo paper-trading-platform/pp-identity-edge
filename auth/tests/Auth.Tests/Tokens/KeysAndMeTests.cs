@@ -187,7 +187,7 @@ public class KeysAndMeTests(PostgresFixture pg)
         await ExecAsync(env.ConnectionString, "INSERT INTO user_roles (user_id, role) VALUES (@id, 'admin')", ("id", id));
         var body = JsonDocument.Parse(await (await GetAsync(env, "/me", token)).Content.ReadAsStringAsync()).RootElement;
         Assert.Equal(["admin", "trader"], body.GetProperty("roles").EnumerateArray().Select(r => r.GetString()!).Order(StringComparer.Ordinal).ToArray());
-        Assert.Equal(["orders:write", "replay:control"], body.GetProperty("permissions").EnumerateArray().Select(r => r.GetString()!).ToArray());
+        Assert.Equal(["instruments:manage", "orders:write", "replay:control", "users:manage"], body.GetProperty("permissions").EnumerateArray().Select(r => r.GetString()!).ToArray());
     }
 
     public static IEnumerable<object[]> BadTokens()
@@ -242,7 +242,7 @@ public class KeysAndMeTests(PostgresFixture pg)
         var banned = await SignInAsync(env, "banned@example.test");
         var deleted = await SignInAsync(env, "deleted@example.test");
         var active = await SignInAsync(env, "active@example.test");
-        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned' WHERE id = @id", ("id", banned.Id));
+        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned', banned_at = now() WHERE id = @id", ("id", banned.Id));
         await ExecAsync(env.ConnectionString, "DELETE FROM users WHERE id = @id", ("id", deleted.Id));
         Assert.Equal(401, (int)(await GetAsync(env, "/me", banned.Token)).StatusCode);
         Assert.Equal(401, (int)(await GetAsync(env, "/me", deleted.Token)).StatusCode);
@@ -281,6 +281,7 @@ public class KeysAndMeTests(PostgresFixture pg)
         var publicOnes = env.Endpoints().Where(e => e.Public).Select(e => e.Pattern).Order(StringComparer.Ordinal).ToArray();
         // the public list of docs/wp/E1.4.md (E1.5's refresh and logout join it: they use the cookie, not a token)
         Assert.Equal(["/.well-known/jwks.json", "/healthz", "/login", "/logout", "/refresh", "/register"], publicOnes);
-        Assert.Equal(["/me", "/stream-ticket"], env.Endpoints().Where(e => e.Protected).Select(e => e.Pattern).Order(StringComparer.Ordinal).ToArray());
+        // the admin user API of E17.2 is protected too (each needs the permission users:manage; its own tests prove it)
+        Assert.Equal(["/admin/users", "/admin/users/{userId}", "/admin/users/{userId}/ban", "/admin/users/{userId}/unban", "/me", "/stream-ticket"], env.Endpoints().Where(e => e.Protected).Select(e => e.Pattern).Order(StringComparer.Ordinal).ToArray());
     }
 }

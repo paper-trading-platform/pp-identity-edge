@@ -156,7 +156,7 @@ public class LoginTests(PostgresFixture pg)
         await using var env = await AuthEnv.CreateAsync(pg);
         var password = await RegisterAsync(env, "known@example.test");
         var bannedPassword = await RegisterAsync(env, "banned@example.test");
-        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned' WHERE email = 'banned@example.test'");
+        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned', banned_at = now() WHERE email = 'banned@example.test'");
 
         var wrong = await LoginAsync(env, "known@example.test", "not-the-password-0");
         var unknown = await LoginAsync(env, "nobody@example.test", password);
@@ -185,7 +185,7 @@ public class LoginTests(PostgresFixture pg)
         await using var env = await AuthEnv.CreateAsync(pg);
         await RegisterAsync(env, "timing@example.test");
         await RegisterAsync(env, "timingbanned@example.test", "banned-password-1");
-        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned' WHERE email = 'timingbanned@example.test'");
+        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned', banned_at = now() WHERE email = 'timingbanned@example.test'");
         await LoginAsync(env, "timing@example.test", "warm-up-password-1"); // load everything once
 
         async Task<double> MedianMsAsync(string email, string password)
@@ -241,9 +241,9 @@ public class LoginTests(PostgresFixture pg)
         Assert.Equal(200, status);
         var body = JsonDocument.Parse(text).RootElement;
         Assert.Equal(["admin", "trader"], body.GetProperty("roles").EnumerateArray().Select(r => r.GetString()!).Order().ToArray());
-        Assert.Equal(["orders:write", "replay:control"], body.GetProperty("permissions").EnumerateArray().Select(r => r.GetString()!).ToArray());
+        Assert.Equal(["instruments:manage", "orders:write", "replay:control", "users:manage"], body.GetProperty("permissions").EnumerateArray().Select(r => r.GetString()!).ToArray());
         var jwt = new JsonWebToken(body.GetProperty("accessToken").GetString()!);
-        Assert.Equal(["orders:write", "replay:control"], jwt.GetPayloadValue<string[]>("perms"));
+        Assert.Equal(["instruments:manage", "orders:write", "replay:control", "users:manage"], jwt.GetPayloadValue<string[]>("perms"));
     }
 
     [Theory]

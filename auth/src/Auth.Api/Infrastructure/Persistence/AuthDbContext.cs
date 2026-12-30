@@ -22,6 +22,8 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
                 // only a hash can be stored here: a plain password never fits this shape
                 t.HasCheckConstraint("ck_users_password_hash_argon2id", "password_hash LIKE '$argon2id$%'");
                 t.HasCheckConstraint("ck_users_status", "status IN ('active','banned')");
+                // a user is banned exactly when it has a ban time (E17.2)
+                t.HasCheckConstraint("ck_users_banned_at_matches_status", "(status = 'banned') = (banned_at IS NOT NULL)");
                 t.HasCheckConstraint("ck_users_display_name_length", "display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 50");
             });
             e.HasKey(x => x.Id);
@@ -32,6 +34,7 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
             e.Property(x => x.Status).HasColumnName("status").HasDefaultValue("active");
             e.Property(x => x.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("now()");
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at").HasDefaultValueSql("now()");
+            e.Property(x => x.BannedAt).HasColumnName("banned_at");
         });
 
         b.Entity<UserRoleRow>(e =>
@@ -83,6 +86,7 @@ public sealed class UserRow
     public string Status { get; set; } = "active";
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? BannedAt { get; set; }
 }
 
 public sealed class UserRoleRow

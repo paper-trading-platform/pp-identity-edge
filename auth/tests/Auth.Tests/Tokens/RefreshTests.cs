@@ -179,7 +179,7 @@ public class RefreshTests(PostgresFixture pg)
         var banned = await NewSessionAsync(env, "banned@example.test");
         var deleted = await NewSessionAsync(env, "deleted@example.test");
         var fine = await NewSessionAsync(env, "fine@example.test");
-        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned' WHERE id = @u", ("u", banned.UserId));
+        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned', banned_at = now() WHERE id = @u", ("u", banned.UserId));
         await ExecAsync(env.ConnectionString, "DELETE FROM users WHERE id = @u", ("u", deleted.UserId));
         Assert.Equal(401, (int)(await PostAsync(env, "/refresh", banned.Cookie)).StatusCode);
         Assert.Equal(401, (int)(await PostAsync(env, "/refresh", deleted.Cookie)).StatusCode);
@@ -197,7 +197,7 @@ public class RefreshTests(PostgresFixture pg)
         await ExecAsync(env.ConnectionString, "INSERT INTO user_roles (user_id, role) VALUES (@u, 'admin')", ("u", s.UserId));
         using var response = await PostAsync(env, "/refresh", s.Cookie);
         var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
-        Assert.Equal(["orders:write", "replay:control"], body.GetProperty("permissions").EnumerateArray().Select(p => p.GetString()!).ToArray());
+        Assert.Equal(["instruments:manage", "orders:write", "replay:control", "users:manage"], body.GetProperty("permissions").EnumerateArray().Select(p => p.GetString()!).ToArray());
         var jwt = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(body.GetProperty("accessToken").GetString());
         Assert.Contains("replay:control", jwt.GetPayloadValue<string[]>("perms"));
     }

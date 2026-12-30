@@ -15,6 +15,9 @@ public static class Problems
     public static IResult Conflict(HttpContext http, string type, string title) =>
         Results.Problem(type: type, title: title, statusCode: StatusCodes.Status409Conflict, instance: http.Request.Path);
 
+    public static IResult NotFound(HttpContext http, string type, string title) =>
+        Results.Problem(type: type, title: title, statusCode: StatusCodes.Status404NotFound, instance: http.Request.Path);
+
     public static IResult Unauthorized(HttpContext http, string type, string title) =>
         Results.Problem(type: type, title: title, statusCode: StatusCodes.Status401Unauthorized, instance: http.Request.Path);
 

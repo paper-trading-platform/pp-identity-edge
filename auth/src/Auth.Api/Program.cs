@@ -2,6 +2,7 @@ using System.Threading.RateLimiting;
 using Auth.Api.Domain;
 using Auth.Api.Features.Accounts.GetMe;
 using Auth.Api.Features.Accounts.Register;
+using Auth.Api.Features.Admin.Users;
 using Auth.Api.Features.Keys.GetPublicKeys;
 using Auth.Api.Features.Stream.CreateTicket;
 using Auth.Api.Features.Tokens.Login;
@@ -159,6 +160,7 @@ app.MapLogout();
 app.MapGetPublicKeys();
 app.MapGetMe();
 app.MapCreateTicket();
+app.MapAdminUsers();
 
 app.Run();
 return 0;

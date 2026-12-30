@@ -117,6 +117,10 @@ namespace Auth.Api.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<DateTimeOffset?>("BannedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("banned_at");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("timestamp with time zone")
@@ -154,6 +158,8 @@ namespace Auth.Api.Infrastructure.Persistence.Migrations
 
                     b.ToTable("users", null, t =>
                         {
+                            t.HasCheckConstraint("ck_users_banned_at_matches_status", "(status = 'banned') = (banned_at IS NOT NULL)");
+
                             t.HasCheckConstraint("ck_users_display_name_length", "display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 50");
 
                             t.HasCheckConstraint("ck_users_email_shape", "char_length(email) BETWEEN 3 AND 254 AND email !~ '[[:space:][:cntrl:]]'");

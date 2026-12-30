@@ -141,7 +141,7 @@ public class SchemaAndSeedTests(PostgresFixture pg)
         Assert.Equal(CheckViolation, await SqlStateOfAsync(() => UserAsync(cs, Guid.NewGuid(), "q@x.io", hash: "$argon2i$v=19$m=1,t=1,p=1$a$b")));
         Assert.Equal(1, await UserAsync(cs, Guid.NewGuid(), "ok@x.io"));
         Assert.Equal(CheckViolation, await SqlStateOfAsync(() => ExecAsync(cs, "UPDATE users SET status = 'deleted' WHERE email = 'ok@x.io'")));
-        Assert.Equal(1, await ExecAsync(cs, "UPDATE users SET status = 'banned' WHERE email = 'ok@x.io'"));
+        Assert.Equal(1, await ExecAsync(cs, "UPDATE users SET status = 'banned', banned_at = now() WHERE email = 'ok@x.io'"));
     }
 
     [Fact]

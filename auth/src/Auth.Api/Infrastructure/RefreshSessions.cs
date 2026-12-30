@@ -33,4 +33,22 @@ public static class RefreshSessions
             if (revoked == 0) return;
         }
     }
+
+    /// <summary>
+    /// Revokes every refresh token of a user that is not revoked yet, in every family (a ban, E17.2). Same rules as RevokeFamilyAsync: call it
+    /// with NO transaction open, after the status change committed; it repeats until a pass finds nothing left. A login or refresh that read the
+    /// user's status FOR SHARE (UserLocks) has committed its token before the ban's UPDATE could commit, so the first pass already sees it.
+    /// </summary>
+    public static async Task RevokeUserAsync(AuthDbContext db, Guid userId, DateTimeOffset now, CancellationToken ct)
+    {
+        for (var pass = 0; pass < 5; pass++)
+        {
+            var revoked = await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                UPDATE refresh_tokens SET revoked_at = GREATEST({now}, issued_at)
+                WHERE id IN (SELECT id FROM refresh_tokens WHERE user_id = {userId} AND revoked_at IS NULL ORDER BY id FOR UPDATE)
+                """, ct);
+            if (revoked == 0) return;
+        }
+    }
 }

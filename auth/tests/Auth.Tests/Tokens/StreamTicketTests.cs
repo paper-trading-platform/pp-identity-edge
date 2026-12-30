@@ -161,7 +161,7 @@ public partial class StreamTicketTests(PostgresFixture pg)
         Assert.Equal(401, (int)(await PostTicketAsync(env, null)).StatusCode);
         Assert.Equal(401, (int)(await PostTicketAsync(env, "garbage")).StatusCode);
         Assert.Equal(401, (int)(await PostTicketAsync(env, token + "x")).StatusCode);
-        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned' WHERE id = @u", ("u", id));
+        await ExecAsync(env.ConnectionString, "UPDATE users SET status = 'banned', banned_at = now() WHERE id = @u", ("u", id));
         using var banned = await PostTicketAsync(env, token);
         Assert.Equal(401, (int)banned.StatusCode);
         Assert.Equal("application/problem+json", banned.Content.Headers.ContentType?.MediaType);

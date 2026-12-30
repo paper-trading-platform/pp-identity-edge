@@ -12,7 +12,7 @@ public static class RolePermissions
     private static readonly Dictionary<string, string[]> Table = new()
     {
         [Trader] = ["orders:write"],
-        [Admin] = ["replay:control"],
+        [Admin] = ["replay:control", "users:manage", "instruments:manage"], // users:manage and instruments:manage are issued since contracts v0.6.0 (ADR-016 amendment, E17.2)
     };
 
     /// <summary>The permissions the roles grant together, sorted and without repeats. An unknown role grants nothing.</summary>

@@ -54,6 +54,14 @@ public static class Login
         var now = clock.GetUtcNow();
         var accessToken = issuer.CreateAccessToken(user.Id, roles); // built first: nothing is stored or sent if it cannot be
         var (refreshValue, refreshHash) = TokenIssuer.NewRefreshToken();
+
+        // The status is read again, with a share lock, in the transaction that stores the token: a ban that lands between the first read and
+        // here is seen, and one that lands after waits for this transaction and then revokes the token (E17.2).
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await UserLocks.ReadStatusForShareAsync(db, user.Id, ct) != "active")
+        {
+            return Problems.Unauthorized(http, "urn:pptrade:problem:invalid-credentials", "The email or password is wrong");
+        }
         db.RefreshTokens.Add(new RefreshTokenRow
         {
             Id = Guid.NewGuid(),
@@ -64,6 +72,7 @@ public static class Login
             ExpiresAt = now + TokenIssuer.RefreshLifetime,
         });
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
 
         RefreshCookie.Set(http.Response, refreshValue); // last: only after the row is stored
         var permissions = RolePermissions.For(roles);

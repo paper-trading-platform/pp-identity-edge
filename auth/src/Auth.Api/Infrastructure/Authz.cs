@@ -1,3 +1,6 @@
+using Auth.Api.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+
 namespace Auth.Api.Infrastructure;
 
 /// <summary>Endpoint metadata: this endpoint is open to everyone on purpose (deny by default: a test fails for an endpoint with neither marker).</summary>
@@ -23,6 +26,29 @@ public static class Authz
 
     public static TBuilder RequirePermission<TBuilder>(this TBuilder builder, string permission) where TBuilder : IEndpointConventionBuilder =>
         builder.Protect(permission);
+
+    /// <summary>
+    /// For privileged operations that act on other users (E17.2, ADR-016 amendment): after the token and its permission passed, the caller's own
+    /// row is read on every request, and anything but an existing `active` user is the same 403 as a missing permission. The token's `perms` are
+    /// never enough alone: a banned admin's access token stays valid for up to 15 minutes. Add it AFTER RequirePermission (filters run in the order
+    /// they are added); without a verified caller it refuses, so a wrong order fails closed.
+    /// </summary>
+    public static TBuilder RequireActiveCaller<TBuilder>(this TBuilder builder) where TBuilder : IEndpointConventionBuilder =>
+        builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var caller = http.GetPrincipal();
+            var status = caller is null
+                ? null
+                : await http.RequestServices.GetRequiredService<AuthDbContext>().Users.AsNoTracking()
+                    .Where(u => u.Id == caller.UserId).Select(u => u.Status).FirstOrDefaultAsync(http.RequestAborted);
+            if (status != "active")
+            {
+                http.Response.Headers.CacheControl = "no-store";
+                return Problems.Forbidden(http);
+            }
+            return await next(context);
+        });
 
     /// <summary>
     /// Deny by default at run time: a request that reaches an endpoint with neither marker gets a 500 problem (it is a programming error, and

@@ -42,22 +42,24 @@ public static class Refresh
             return Invalid(http);
         }
 
-        var user = await db.Users.AsNoTracking().Where(u => u.Id == consumed.UserId).Select(u => new { u.Id, u.Status }).FirstOrDefaultAsync(ct);
-        if (user is null || user.Status != "active")
+        // FOR SHARE, inside this transaction: a ban's UPDATE waits for us, and its revoke then finds the token stored below (E17.2)
+        var status = await UserLocks.ReadStatusForShareAsync(db, consumed.UserId, ct);
+        if (status != "active")
         {
             await tx.CommitAsync(ct); // the consumed row is committed first: holding it while locking the family could deadlock with a logout
             await RefreshSessions.RevokeFamilyAsync(db, consumed.FamilyId, now, ct); // a banned or deleted user's session ends here
             return Invalid(http);
         }
 
-        var roles = await db.UserRoles.AsNoTracking().Where(r => r.UserId == user.Id).Select(r => r.Role).ToListAsync(ct);
-        var accessToken = issuer.CreateAccessToken(user.Id, roles); // built first: nothing is stored or sent if it cannot be
+        var userId = consumed.UserId;
+        var roles = await db.UserRoles.AsNoTracking().Where(r => r.UserId == userId).Select(r => r.Role).ToListAsync(ct);
+        var accessToken = issuer.CreateAccessToken(userId, roles); // built first: nothing is stored or sent if it cannot be
         var (refreshValue, refreshHash) = TokenIssuer.NewRefreshToken();
         var replacement = Guid.NewGuid();
         db.RefreshTokens.Add(new RefreshTokenRow
         {
             Id = replacement,
-            UserId = user.Id,
+            UserId = userId,
             TokenHash = refreshHash,
             FamilyId = consumed.FamilyId,
             IssuedAt = now,
@@ -73,7 +75,7 @@ public static class Refresh
             accessToken,
             tokenType = "Bearer",
             expiresIn = (int)TokenIssuer.AccessLifetime.TotalSeconds,
-            userId = user.Id,
+            userId,
             roles = roles.Order(StringComparer.Ordinal).ToArray(),
             permissions = RolePermissions.For(roles),
         });
