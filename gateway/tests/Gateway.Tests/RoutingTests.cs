@@ -7,7 +7,7 @@ namespace Gateway.Tests;
 // The route table of docs/wp/E12.1.md against in-process fake backends.
 public class RoutingTests
 {
-    private static readonly string[] Files = ["auth.yaml", "market-data.yaml", "ledger.yaml", "admin-replay.yaml"];
+    private static readonly string[] Files = ["auth.yaml", "market-data.yaml", "ledger.yaml", "admin-replay.yaml", "admin-users.yaml", "admin-instruments.yaml"];
 
     private static string ClusterFor(string path) => path switch
     {
@@ -15,12 +15,17 @@ public class RoutingTests
         _ when path.StartsWith("/api/market/", StringComparison.Ordinal) => "market-data",
         _ when path.StartsWith("/api/ledger/", StringComparison.Ordinal) => "ledger",
         _ when path.StartsWith("/api/admin/replay/", StringComparison.Ordinal) => "ingestion",
+        _ when path.StartsWith("/api/admin/users", StringComparison.Ordinal) => "auth",
+        _ when path.StartsWith("/api/admin/instruments/", StringComparison.Ordinal) => "market-data",
         _ => throw new InvalidOperationException(path),
     };
 
-    private static string Prefix(string path) => path.StartsWith("/api/admin/replay/", StringComparison.Ordinal) ? "/api/admin/replay" : path[..path.IndexOf('/', 5)];
+    // what the gateway removes: the whole API prefix for replay; for the two user and instrument admin APIs only `/api` (the backends serve `/admin/...`, E17.3 D1)
+    private static string Prefix(string path) => path.StartsWith("/api/admin/replay/", StringComparison.Ordinal) ? "/api/admin/replay"
+        : path.StartsWith("/api/admin/users", StringComparison.Ordinal) || path.StartsWith("/api/admin/instruments/", StringComparison.Ordinal) ? "/api"
+        : path[..path.IndexOf('/', 5)];
 
-    private static string Fill(string path) => path.Replace("{symbol}", "BTCUSDT").Replace("{id}", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d");
+    private static string Fill(string path) => path.Replace("{symbol}", "BTCUSDT").Replace("{id}", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d").Replace("{userId}", "3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b");
 
     public static IEnumerable<object[]> ContractOperations() =>
         Files.SelectMany(Contracts.Operations).Select(o => new object[] { o.Method, o.Path });

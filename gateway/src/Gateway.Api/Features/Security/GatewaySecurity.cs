@@ -19,7 +19,7 @@ public static class GatewaySecurity
     public const string Issuer = "pptrade-auth";
     public const string Audience = "pptrade";
     private const int MaxTokenLength = 8192;
-    private static readonly string[] Permissions = ["orders:write", "replay:control"];
+    private static readonly string[] Permissions = ["orders:write", "replay:control", "users:manage", "instruments:manage"];
 
     public static IServiceCollection AddGatewaySecurity(this IServiceCollection services, IConfiguration configuration)
     {

@@ -9,9 +9,9 @@ namespace Gateway.Tests;
 // Token and permission checks of the gateway (docs/wp/E12.2.md), against real tokens and fake backends.
 public class SecurityTests
 {
-    private static readonly string[] Files = ["auth.yaml", "market-data.yaml", "ledger.yaml", "admin-replay.yaml"];
+    private static readonly string[] Files = ["auth.yaml", "market-data.yaml", "ledger.yaml", "admin-replay.yaml", "admin-users.yaml", "admin-instruments.yaml"];
 
-    private static string Fill(string path) => path.Replace("{symbol}", "BTCUSDT").Replace("{id}", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d");
+    private static string Fill(string path) => path.Replace("{symbol}", "BTCUSDT").Replace("{id}", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d").Replace("{userId}", "3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b");
 
     private static HttpRequestMessage Request(string method, string path, string? token = null)
     {
@@ -61,6 +61,11 @@ public class SecurityTests
                 break;
             case "perm:replay:control":
                 Assert.Equal([401, 403, 200, 403], [none.Status, asTrader.Status, asAdmin.Status, asRolesOnly.Status]);
+                break;
+            case "perm:users:manage":
+            case "perm:instruments:manage":
+                // an admin token with only replay:control is not enough, and nor is a trader's (the full matrix is in AdminRoutesTests)
+                Assert.Equal([401, 403, 403, 403], [none.Status, asTrader.Status, asAdmin.Status, asRolesOnly.Status]);
                 break;
             default:
                 Assert.Fail("unknown access " + access);

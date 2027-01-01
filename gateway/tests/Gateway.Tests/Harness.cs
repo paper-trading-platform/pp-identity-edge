@@ -120,7 +120,7 @@ public sealed class GatewayEnv : IAsyncDisposable
             b.UseSetting("Auth:JwksMinRefreshSeconds", "1");
             foreach (var (k, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(k, value);
         });
-        var token = withDefaultToken ? Tokens.Create(key, ["orders:write", "replay:control"], ["trader", "admin"]) : null;
+        var token = withDefaultToken ? Tokens.Create(key, ["orders:write", "replay:control", "users:manage", "instruments:manage"], ["trader", "admin"]) : null;
         return new GatewayEnv(factory, backends, jwks, key, token);
     }
 

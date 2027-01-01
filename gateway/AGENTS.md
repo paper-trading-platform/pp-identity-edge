@@ -17,6 +17,7 @@ One front door. Nothing reaches a backend without the right checks, and nothing 
 | E12.1 | Routes | E0.5 |
 | E12.2 | Token check and permission policy | E1.4, E12.1 |
 | E12.3 | CORS and request id | E12.1 |
+| E17.3 | Routes for the user and instrument admin APIs (`users:manage`, `instruments:manage`) | E12.2, E17.1, E17.2 |
 
 Details: [build roadmap, E12](../../docs/roadmap/build-roadmap.md#e12-api-gateway).
 
