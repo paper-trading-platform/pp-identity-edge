@@ -18,6 +18,7 @@ One front door. Nothing reaches a backend without the right checks, and nothing 
 | E12.2 | Token check and permission policy | E1.4, E12.1 |
 | E12.3 | CORS and request id | E12.1 |
 | E17.3 | Routes for the user and instrument admin APIs (`users:manage`, `instruments:manage`) | E12.2, E17.1, E17.2 |
+| E12.6 | `/health` asks ingestion's open ops port, not its control API ([spec](../../docs/wp/E12.6.md)) | E12.1, E2.7 |
 
 Details: [build roadmap, E12](../../docs/roadmap/build-roadmap.md#e12-api-gateway).
 

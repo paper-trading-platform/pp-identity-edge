@@ -8,7 +8,7 @@ Scope, strategy, work packages and the gate are in [AGENTS.md](AGENTS.md). Proje
 - An **allow-list**, one route per contract path and method, never a catch-all on a prefix: `/api/auth/*` (register, login, refresh, logout, me, stream-ticket) to auth; `/api/market/*` to market-data-api; `/api/ledger/*` (account, orders, orders/{id}, orders/{id}/cancel, positions, pnl/realized, history) to the ledger; `/api/admin/replay/*` (status, start, pause, resume, stop, speed) to the ingestion control API. The prefix is removed (the backends serve root-relative paths); the admin user and instrument routes remove only `/api`, because auth and market-data-api serve them under `/admin/…` (E17.3). Anything else, including the ledger's `/internal/**`, a backend's `/healthz` or `/metrics`, `/.well-known/jwks.json` and `/stream`, is a 404 that no backend sees. A test compares the route table with the contract files (the four above, plus the two admin ones of E17.3) in both directions.
 - A path with a dot segment, an encoded slash or a backslash is a 400 (`RequestPathGuard`).
 - Backend addresses: `ReverseProxy:Clusters:<auth|market-data|ledger|ingestion>:Destinations:d1:Address`, defaults are the compose service names; any can be set by an environment variable, for example `ReverseProxy__Clusters__auth__Destinations__d1__Address`.
-- `GET /healthz`: the gateway is alive. `GET /health`: every backend asked at once with a 2 s timeout (`/healthz`, or `/status` for the ingestion cluster); `{"status":"ok"|"degraded","backends":{"auth":"up",...}}`, 200 or 503, never an address or an error text.
+- `GET /healthz`: the gateway is alive. `GET /health`: every backend asked at once with a 2 s timeout on `/healthz`, without a token; `{"status":"ok"|"degraded","backends":{"auth":"up",...}}`, 200 or 503, never an address or an error text. A cluster's `Metadata:HealthAddress` names another address for this check only (missing or blank: the proxied address); ingestion has one, `http://ingestion:9101`, because every route of its control API needs a token (E2.7, E12.6). So ingestion is `up` when it answers there and reaches Kafka.
 - A backend that is down or too slow gives a plain 502 or 504 problem (`urn:pptrade:problem:bad-gateway`).
 - `make test` and `make lint` (`dotnet test`, `dotnet format --verify-no-changes`).
 
@@ -41,7 +41,7 @@ Scope, strategy, work packages and the gate are in [AGENTS.md](AGENTS.md). Proje
 
 ## Container image (E12.4)
 - `docker build -t pp/gateway:dev .` in this folder (context `identity-edge/gateway/`): the aspnet image, user 1654, port 8080, `HEALTHCHECK` through `Gateway.Api healthcheck`, which asks the process's own `/healthz` (**not** `/health`: a backend that is down must not make the gateway unhealthy) and prints nothing. No secret, key or backend address is in the image.
-- Environment (names only): `ReverseProxy__Clusters__<auth|market-data|ledger|ingestion>__Destinations__d1__Address`, `Auth__JwksUrl`, `Auth__JwksCacheSeconds`, `Auth__JwksMinRefreshSeconds`, `Auth__JwksFetchTimeoutSeconds`, `Cors__DashboardOrigin`.
+- Environment (names only): `ReverseProxy__Clusters__<auth|market-data|ledger|ingestion>__Destinations__d1__Address`, `ReverseProxy__Clusters__<name>__Metadata__HealthAddress`, `Auth__JwksUrl`, `Auth__JwksCacheSeconds`, `Auth__JwksMinRefreshSeconds`, `Auth__JwksFetchTimeoutSeconds`, `Cors__DashboardOrigin`.
 - Checked by running it with no backends: healthy within 30 s, `/health` answers 503 with every backend `down`, and a protected route without a token is 401.
 
 ## The client address (E12.5)

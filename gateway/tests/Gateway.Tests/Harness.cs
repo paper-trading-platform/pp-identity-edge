@@ -77,10 +77,11 @@ public sealed class GatewayEnv : IAsyncDisposable
 {
     public static readonly string[] Clusters = ["auth", "market-data", "ledger", "ingestion"];
 
-    private GatewayEnv(WebApplicationFactory<Program> factory, Dictionary<string, FakeBackend?> backends, FakeJwks jwks, TestKey key, string? defaultToken)
+    private GatewayEnv(WebApplicationFactory<Program> factory, Dictionary<string, FakeBackend?> backends, FakeBackend? ingestionOps, FakeJwks jwks, TestKey key, string? defaultToken)
     {
         Factory = factory;
         Backends = backends;
+        IngestionOps = ingestionOps;
         Jwks = jwks;
         Key = key;
         DefaultToken = defaultToken;
@@ -91,6 +92,9 @@ public sealed class GatewayEnv : IAsyncDisposable
     public WebApplicationFactory<Program> Factory { get; }
 
     public Dictionary<string, FakeBackend?> Backends { get; }
+
+    /// <summary>Ingestion's ops port (/healthz and /metrics, open), apart from its control API in <see cref="Backends"/> (E12.6).</summary>
+    public FakeBackend? IngestionOps { get; }
 
     public FakeJwks Jwks { get; }
 
@@ -108,6 +112,7 @@ public sealed class GatewayEnv : IAsyncDisposable
         var missing = (absent ?? []).ToHashSet();
         var backends = new Dictionary<string, FakeBackend?>();
         foreach (var name in Clusters) backends[name] = missing.Contains(name) ? null : await FakeBackend.StartAsync(name);
+        var ingestionOps = missing.Contains("ingestion") ? null : await FakeBackend.StartAsync("ingestion-ops");
         var key = new TestKey();
         var jwks = await FakeJwks.StartAsync(key);
         var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
@@ -116,15 +121,16 @@ public sealed class GatewayEnv : IAsyncDisposable
             {
                 b.UseSetting($"ReverseProxy:Clusters:{name}:Destinations:d1:Address", backend?.Address ?? "http://127.0.0.1:1");
             }
+            b.UseSetting("ReverseProxy:Clusters:ingestion:Metadata:HealthAddress", ingestionOps?.Address ?? "http://127.0.0.1:1");
             b.UseSetting("Auth:JwksUrl", jwks.Url);
             b.UseSetting("Auth:JwksMinRefreshSeconds", "1");
             foreach (var (k, value) in settings ?? new Dictionary<string, string?>()) b.UseSetting(k, value);
         });
         var token = withDefaultToken ? Tokens.Create(key, ["orders:write", "replay:control", "users:manage", "instruments:manage"], ["trader", "admin"]) : null;
-        return new GatewayEnv(factory, backends, jwks, key, token);
+        return new GatewayEnv(factory, backends, ingestionOps, jwks, key, token);
     }
 
-    public IEnumerable<Seen> Everything() => Backends.Values.Where(b => b is not null).SelectMany(b => b!.Requests);
+    public IEnumerable<Seen> Everything() => Backends.Values.Append(IngestionOps).Where(b => b is not null).SelectMany(b => b!.Requests);
 
     /// <summary>A new client that sends no Authorization header.</summary>
     public HttpClient Anonymous() => Factory.CreateClient();
@@ -147,7 +153,7 @@ public sealed class GatewayEnv : IAsyncDisposable
     {
         Client.Dispose();
         await Factory.DisposeAsync();
-        foreach (var backend in Backends.Values) if (backend is not null) await backend.DisposeAsync();
+        foreach (var backend in Backends.Values.Append(IngestionOps)) if (backend is not null) await backend.DisposeAsync();
         await Jwks.DisposeAsync();
         Key.Dispose();
     }
