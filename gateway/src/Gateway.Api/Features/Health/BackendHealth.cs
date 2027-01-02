@@ -3,7 +3,9 @@ using System.Text.Json;
 namespace Gateway.Api.Features.Health;
 
 // GET /health: one answer for every backend. Each is asked at the same time, with a short timeout, on its health path (`Metadata:HealthPath`
-// of its cluster, `/healthz` by default). The answer says only up or down: never an address, an error text or a backend's own response.
+// of its cluster, `/healthz` by default). A backend whose health is on another port than its API names it in `Metadata:HealthAddress`
+// (ingestion: its control API needs a token on every route, its ops port is open, E12.6); real requests never go there.
+// The answer says only up or down: never an address, an error text or a backend's own response.
 public static class BackendHealth
 {
     public const string ClientName = "backend-health";
@@ -14,7 +16,7 @@ public static class BackendHealth
     private static async Task<IResult> HandleAsync(IConfiguration configuration, IHttpClientFactory clients, CancellationToken ct)
     {
         var checks = configuration.GetSection("ReverseProxy:Clusters").GetChildren()
-            .Select(cluster => (Name: cluster.Key, Address: cluster["Destinations:d1:Address"], Path: cluster["Metadata:HealthPath"] ?? "/healthz"))
+            .Select(cluster => (Name: cluster.Key, Address: HealthAddressOf(cluster), Path: cluster["Metadata:HealthPath"] ?? "/healthz"))
             .ToArray();
         var client = clients.CreateClient(ClientName);
         var results = await Task.WhenAll(checks.Select(async check => (check.Name, Up: await IsUpAsync(client, check.Address, check.Path, ct))));
@@ -26,6 +28,9 @@ public static class BackendHealth
             statusCode: allUp ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable,
             options: new JsonSerializerOptions(JsonSerializerDefaults.Web) { DictionaryKeyPolicy = null });
     }
+
+    private static string? HealthAddressOf(IConfigurationSection cluster) =>
+        cluster["Metadata:HealthAddress"] is { } own && !string.IsNullOrWhiteSpace(own) ? own : cluster["Destinations:d1:Address"];
 
     private static async Task<bool> IsUpAsync(HttpClient client, string? address, string path, CancellationToken ct)
     {
